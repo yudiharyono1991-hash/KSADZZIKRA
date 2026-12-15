@@ -346,6 +346,7 @@ export interface ZakatDistribution {
 export type UserRole = 'SUPERADMIN' | 'CASHIER' | 'ADMIN' | 'MANAGER' | 'PENGURUS' | 'OWNER' | 'STAFF_GUDANG' | 'STAFF_LAPANGAN' | 'CLEANING_SERVICE' | 'PELANGGAN';
 
 export interface CurrentUser {
+  id?: string;
   name: string;
   username: string;
   role: UserRole;
@@ -382,6 +383,22 @@ export interface ClosingRecord {
   notes: string;
   createdBy: string;
   timestamp: string;
+}
+
+export interface ShiftClosingRecord {
+  id: string;
+  tenantId: string;
+  date: string;
+  shiftName: string;
+  cashierName: string;
+  totalExpected: number;
+  totalActual: number;
+  difference: number;
+  transactionsCount: number;
+  expensesTotal: number;
+  notes?: string;
+  branchId?: string;
+  createdAt: string;
 }
 
 export interface UserAccount {

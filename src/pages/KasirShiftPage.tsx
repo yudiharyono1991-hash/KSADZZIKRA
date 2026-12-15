@@ -22,7 +22,14 @@ const getLocalTodayDate = () => {
 };
 
 export default function KasirShiftPage() {
-  const { transactions, products, currentUser, addExpense, updateExpense, expenses, journalEntries, addJournalEntry, addLog, attendances, clockIn, clockOut, activeBranchId, requestAttendanceCorrection, settings, getCalculatedPettyCash, customers, kasbonPayments, updateCustomer, addKasbonPayment, coaList, addJournalEntries, auditLogs } = useAppStore();
+  const { transactions, products, currentUser, users, addExpense, updateExpense, expenses, journalEntries, addJournalEntry, addLog, attendances, clockIn, clockOut, activeBranchId, requestAttendanceCorrection, settings, getCalculatedPettyCash, customers, kasbonPayments, updateCustomer, addKasbonPayment, coaList, addJournalEntries, auditLogs, shiftClosings, addShiftClosing } = useAppStore();
+  const currentUserId = currentUser?.id || users.find(u => u.username === currentUser?.username)?.id || currentUser?.username || '';
+  const isMyAttendance = (a: { userId?: string; userName?: string }) =>
+    Boolean(currentUser) && (
+      (currentUserId && a.userId === currentUserId) ||
+      (currentUser?.username && a.userId === currentUser.username) ||
+      (!a.userId && a.userName === currentUser?.name)
+    );
   const [pettyCashAmount, setPettyCashAmount] = useState('');
   const [pettyCashDesc, setPettyCashDesc] = useState('');
   const [pettyCashCustomDesc, setPettyCashCustomDesc] = useState('');
@@ -182,8 +189,9 @@ export default function KasirShiftPage() {
     (!currentUser?.name || !tx.cashierName || tx.cashierName.trim().toLowerCase() === currentUser.name.trim().toLowerCase())
   );
 
-  const myAttendance = currentUser ? attendances.find(a => a.userId === currentUser.username && a.date === today) : undefined;
-
+  const activeAttendance = currentUser ? attendances.find(a => isMyAttendance(a) && a.date === today && !a.clockOut) : undefined;
+  const lastAttendance = currentUser ? attendances.find(a => isMyAttendance(a) && a.date === today) : undefined;
+  const myAttendance = activeAttendance || lastAttendance;
   const myExpenses = (expenses || []).filter(exp => 
     getLocalDateStr(exp.date) === today && exp.category === 'OPERASIONAL'
   );
@@ -255,31 +263,49 @@ export default function KasirShiftPage() {
   // Fisik Tunai yang Diharapkan adalah SISA SALDO BENAR di Jurnal Kas (1-1000)
   const expectedCash = getCalculatedPettyCash();
 
-  const shiftLogs = (auditLogs || []).filter(log => log.action === 'SHIFT_CLOSED');
-const sortedShiftLogs = shiftLogs.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
-const lastShiftLog = sortedShiftLogs[0];
+  const targetBranchId = activeBranchId || currentUser?.branchId;
+  const branchShiftClosings = (shiftClosings || []).filter(c => !targetBranchId || !c.branchId || c.branchId === targetBranchId);
+  const sortedShiftClosings = [...branchShiftClosings].sort((a, b) => new Date(b.createdAt || b.date).getTime() - new Date(a.createdAt || a.date).getTime());
+  const latestClosing = sortedShiftClosings[0];
+
   let lastShiftInfo = null;
-  if (lastShiftLog) {
-    const d = new Date(lastShiftLog.timestamp);
-    const dateStr = d.toLocaleDateString('id-ID', { day: '2-digit', month: 'short', year: 'numeric' });
-    const timeStr = d.toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' });
-    const match = lastShiftLog.details.match(/Fisik:\s*Rp\s*([\d.,]+)/);
-    let cashValue = 'Rp 0';
-    if (match) {
-      const rawNum = parseInt(match[1].replace(/\./g, '').replace(/,/g, ''), 10);
-      if (!isNaN(rawNum)) {
-        const roundedNum = Math.round(rawNum / 100) * 100;
-        cashValue = `Rp ${roundedNum.toLocaleString('id-ID')}`;
-      } else {
-        cashValue = `Rp ${match[1]}`;
-      }
-    }
+  if (latestClosing) {
+    const d = new Date(latestClosing.createdAt || latestClosing.date);
+    const isValidDate = !isNaN(d.getTime());
+    const dateStr = isValidDate ? d.toLocaleDateString('id-ID', { day: '2-digit', month: 'short', year: 'numeric' }) : latestClosing.date;
+    const timeStr = isValidDate ? d.toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' }) : '-';
     lastShiftInfo = {
       date: dateStr,
       time: timeStr,
-      cash: cashValue,
-      user: lastShiftLog.user || 'Unknown'
+      cash: `Rp ${Number(latestClosing.totalActual || 0).toLocaleString('id-ID')}`,
+      user: latestClosing.cashierName || 'Unknown'
     };
+  } else {
+    const shiftLogs = (auditLogs || []).filter(log => log.action === 'SHIFT_CLOSED');
+    const sortedShiftLogs = [...shiftLogs].sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+    const lastShiftLog = sortedShiftLogs[0];
+    if (lastShiftLog) {
+      const d = new Date(lastShiftLog.timestamp);
+      const dateStr = d.toLocaleDateString('id-ID', { day: '2-digit', month: 'short', year: 'numeric' });
+      const timeStr = d.toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' });
+      const match = lastShiftLog.details.match(/Fisik:\s*Rp\s*([\d.,]+)/);
+      let cashValue = 'Rp 0';
+      if (match) {
+        const rawNum = parseInt(match[1].replace(/\./g, '').replace(/,/g, ''), 10);
+        if (!isNaN(rawNum)) {
+          const roundedNum = Math.round(rawNum / 100) * 100;
+          cashValue = `Rp ${roundedNum.toLocaleString('id-ID')}`;
+        } else {
+          cashValue = `Rp ${match[1]}`;
+        }
+      }
+      lastShiftInfo = {
+        date: dateStr,
+        time: timeStr,
+        cash: cashValue,
+        user: lastShiftLog.user || 'Unknown'
+      };
+    }
   }
 
   const handleAddPettyCash = (e: React.FormEvent) => {
@@ -399,6 +425,20 @@ const lastShiftLog = sortedShiftLogs[0];
     processDigital('1-1053', digitalBalances.tokopedia, 'Tokopedia');
     processDigital('1117', digitalBalances.dana, 'Saldo Dana Dokuku');
 
+    const activeTxCount = myTransactions.filter(t => !t.isVoided).length;
+    addShiftClosing({
+      date: today,
+      shiftName: `Shift ${currentUser?.name || 'Kasir'}`,
+      cashierName: currentUser?.name || 'Kasir',
+      totalExpected: expectedCash,
+      totalActual: Number(actualCash),
+      difference: variance,
+      transactionsCount: activeTxCount,
+      expensesTotal: totalPettyCash,
+      notes: `Tunai: Rp ${totalTunai.toLocaleString('id-ID')} | QRIS: Rp ${totalQris.toLocaleString('id-ID')} | Transfer: Rp ${totalTransfer.toLocaleString('id-ID')} | Kasbon: Rp ${totalKasbon.toLocaleString('id-ID')}`,
+      branchId: activeBranchId || currentUser?.branchId || undefined
+    });
+
     addLog(
       'SHIFT_CLOSED',
       'SYSTEM',
@@ -413,7 +453,7 @@ const lastShiftLog = sortedShiftLogs[0];
   const [historyFilter, setHistoryFilter] = useState<'ALL' | '7_DAYS' | '1_MONTH' | '1_YEAR'>('7_DAYS');
 
   const filteredHistory = (attendances || []).filter(a => {
-    if (a.userId !== currentUser?.username) return false;
+    if (!isMyAttendance(a)) return false;
     if (historyFilter === 'ALL') return true;
     
     const attDate = new Date(a.date);
@@ -471,7 +511,7 @@ const lastShiftLog = sortedShiftLogs[0];
                 )}
               </div>
               <div className="flex gap-2">
-                {!myAttendance && currentUser && !clockingMode && (
+                {(!myAttendance || (myAttendance && myAttendance.clockOut)) && currentUser && !clockingMode && (
                   <button 
                     onClick={() => setClockingMode('IN')}
                     className="bg-teal-600 hover:bg-teal-700 text-white font-bold py-2 px-6 rounded-lg transition-colors flex items-center gap-2"
@@ -586,7 +626,7 @@ const lastShiftLog = sortedShiftLogs[0];
                               }
 
                               if (clockingMode === 'IN') {
-                                clockIn(currentUser.username, currentUser.name, selfieData, locationData.lat, locationData.lng);
+                                clockIn(currentUserId, currentUser.name, selfieData, locationData.lat, locationData.lng);
                               } else if (clockingMode === 'OUT' && myAttendance) {
                                 clockOut(myAttendance.id, selfieData, locationData.lat, locationData.lng);
                               }
@@ -1486,7 +1526,7 @@ const lastShiftLog = sortedShiftLogs[0];
                           const dateStr = d.toISOString().split('T')[0];
                           const newAtt = {
                             id: Date.now().toString() + '-' + dateStr,
-                            userId: currentUser.username,
+                            userId: currentUserId,
                             userName: currentUser.name,
                             date: dateStr,
                             clockIn: d.toISOString(),
@@ -1514,7 +1554,7 @@ const lastShiftLog = sortedShiftLogs[0];
                         const todayLocal = getLocalTodayDate();
                         const newAtt = {
                           id: attId,
-                          userId: currentUser.username,
+                          userId: currentUserId,
                           userName: currentUser.name,
                           date: todayLocal,
                           clockIn: new Date().toISOString(),

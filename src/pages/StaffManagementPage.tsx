@@ -58,7 +58,7 @@ export default function StaffManagementPage() {
   const datesInRange = startDate && endDate ? getDatesInRange(startDate, endDate) : [];
   // Proses semua Kasir & Staff, kecuali akun percobaan "Yudi Hariyono"
   const staffUsers = users.filter(u => 
-    (u.role === 'CASHIER' || u.role.startsWith('STAFF')) &&
+    (u.role === 'CASHIER' || u.role.startsWith('STAFF') || u.role === 'ADMIN') &&
     !u.name.toLowerCase().includes('yudi hariyono')
   );
 

@@ -1,5 +1,5 @@
-import React, { useState, useEffect, useRef } from 'react';
-import { useBranchData } from '../../hooks/useBranchData';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
+import { useAppStore } from '../../store';
 import { isSupabaseConfigured } from '../../lib/supabase';
 import { 
   Building, 
@@ -27,10 +27,60 @@ interface TopBarProps {
   onToggleDesktopSidebar?: () => void;
 }
 
+const LiveClock = () => {
+  const [time, setTime] = useState(() => new Date());
+  useEffect(() => {
+    const timer = setInterval(() => setTime(new Date()), 1000);
+    return () => clearInterval(timer);
+  }, []);
+  return (
+    <div className="flex items-center space-x-3 text-right">
+      <div className="text-[10px] font-bold tracking-wider text-gray-700 dark:text-slate-300">
+        <div className="flex items-center space-x-1 justify-end">
+          <Calendar className="w-3.5 h-3.5 text-green-700" />
+          <span>{time.toLocaleDateString('id-ID', { year: 'numeric', month: 'short', day: 'numeric' })}</span>
+        </div>
+        <div className="flex items-center space-x-1 justify-end text-gray-500 dark:text-slate-400 font-mono mt-0.5 font-semibold text-[9px]">
+          <Clock className="w-3 h-3 text-green-600" />
+          <span>{time.toLocaleTimeString('id-ID', { hour12: false })} WIB</span>
+        </div>
+      </div>
+    </div>
+  );
+};
+
 export default function TopBar({ onToggleSidebar, onToggleDesktopSidebar }: TopBarProps) {
-  const { transactions, products, currentUser, branches, activeBranchId, setActiveBranchId, logout, users, updateUser, onlineOrders, notifications, markNotificationAsRead, isDarkMode, toggleDarkMode, syncFromSupabase } = useBranchData();
+  const rawTransactions = useAppStore(s => s.transactions);
+  const rawProducts = useAppStore(s => s.products);
+  const currentUser = useAppStore(s => s.currentUser);
+  const branches = useAppStore(s => s.branches);
+  const activeBranchId = useAppStore(s => s.activeBranchId);
+  const setActiveBranchId = useAppStore(s => s.setActiveBranchId);
+  const logout = useAppStore(s => s.logout);
+  const users = useAppStore(s => s.users);
+  const updateUser = useAppStore(s => s.updateUser);
+  const rawOnlineOrders = useAppStore(s => s.onlineOrders);
+  const rawNotifications = useAppStore(s => s.notifications);
+  const markNotificationAsRead = useAppStore(s => s.markNotificationAsRead);
+  const isDarkMode = useAppStore(s => s.isDarkMode);
+  const toggleDarkMode = useAppStore(s => s.toggleDarkMode);
+  const syncFromSupabase = useAppStore(s => s.syncFromSupabase);
+
+  const isGlobalAdmin = !currentUser?.branchId || ['OWNER', 'SUPERADMIN', 'PENGURUS'].includes(currentUser?.role || '');
+  const userBranchId = currentUser?.branchId;
+
+  const products = useMemo(
+    () => (rawProducts || []).filter(p => isGlobalAdmin || p.branchId === userBranchId || !p.branchId),
+    [rawProducts, isGlobalAdmin, userBranchId]
+  );
+
+  const productMap = useMemo(() => {
+    const map = new Map<string, any>();
+    (products || []).forEach(p => map.set(p.id, p));
+    return map;
+  }, [products]);
+
   const [isSyncing, setIsSyncing] = useState(false);
-  const [time, setTime] = useState(new Date());
   const [isUserMenuOpen, setIsUserMenuOpen] = useState(false);
   const [isNotifOpen, setIsNotifOpen] = useState(false);
   const notifRef = useRef<HTMLDivElement>(null);
@@ -53,11 +103,6 @@ export default function TopBar({ onToggleSidebar, onToggleDesktopSidebar }: TopB
   };
 
   useEffect(() => {
-    const timer = setInterval(() => setTime(new Date()), 1000);
-    return () => clearInterval(timer);
-  }, []);
-
-  useEffect(() => {
     const handleClickOutside = (event: MouseEvent) => {
       if (notifRef.current && !notifRef.current.contains(event.target as Node)) {
         setIsNotifOpen(false);
@@ -70,99 +115,95 @@ export default function TopBar({ onToggleSidebar, onToggleDesktopSidebar }: TopB
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
 
-  const now = new Date();
-  const year = now.getFullYear();
-  const month = String(now.getMonth() + 1).padStart(2, '0');
-  const day = String(now.getDate()).padStart(2, '0');
-  const todayDateStr = `${year}-${month}-${day}`;
+  const { todaySales, todayPPOBSales, todayMargin, todayPPOBMargin } = useMemo(() => {
+    const now = new Date();
+    const todayDateStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+    let sales = 0;
+    let ppobSales = 0;
+    let margin = 0;
+    let ppobMargin = 0;
 
-  // Today's total sales breakdown
-  let todaySales = 0;
-  let todayPPOBSales = 0;
+    (rawTransactions || []).forEach(tx => {
+      if (!isGlobalAdmin && tx.branchId !== userBranchId) return;
+      if (tx.isVoided || !String(tx.timestamp || '').startsWith(todayDateStr)) return;
 
-  transactions
-    .filter(tx => String(tx.timestamp || '').startsWith(todayDateStr) && !tx.isVoided)
-    .forEach(tx => {
       let itemPhys = 0;
       let itemPpob = 0;
+      let hasPPOB = false;
+      let hasPhysical = false;
+
       tx.items?.forEach((item: any) => {
-        const prod = products.find(p => p.id === item.productId);
+        const prod = productMap.get(item.productId);
         const line = Number(item.price || 0) * Number(item.quantity || 0);
-        if (prod?.isPPOB) itemPpob += line;
-        else itemPhys += line;
+        if (prod?.isPPOB) {
+          itemPpob += line;
+          hasPPOB = true;
+        } else {
+          itemPhys += line;
+          hasPhysical = true;
+        }
       });
+
       const itemSum = itemPhys + itemPpob;
       if (itemSum > 0) {
         const physShare = Math.round(tx.totalAmount * (itemPhys / itemSum));
-        todaySales += physShare;
-        todayPPOBSales += (tx.totalAmount - physShare);
+        sales += physShare;
+        ppobSales += (tx.totalAmount - physShare);
       } else {
-        todaySales += tx.totalAmount;
+        sales += tx.totalAmount;
       }
-    });
-
-  // Today's margin breakdown
-  let todayMargin = 0;
-  let todayPPOBMargin = 0;
-
-  transactions
-    .filter(tx => String(tx.timestamp || '').startsWith(todayDateStr) && !tx.isVoided)
-    .forEach(tx => {
-      const hasPPOB = tx.items?.some(i => {
-        const prod = products.find(p => p.id === i.productId);
-        return prod?.isPPOB;
-      });
-      const hasPhysical = tx.items?.some(i => {
-        const prod = products.find(p => p.id === i.productId);
-        return !prod?.isPPOB;
-      });
 
       if (hasPPOB && !hasPhysical) {
-        todayPPOBMargin += (tx.marginContribution || 0);
+        ppobMargin += (tx.marginContribution || 0);
       } else if (!hasPPOB && hasPhysical) {
-        todayMargin += (tx.marginContribution || 0);
+        margin += (tx.marginContribution || 0);
       } else {
         let pMargin = 0;
-        let ppobMargin = 0;
-        tx.items.forEach(i => {
-          const prod = products.find(p => p.id === i.productId);
+        let pPpobMargin = 0;
+        (tx.items || []).forEach((i: any) => {
+          const prod = productMap.get(i.productId);
           const cogs = i.costPrice || prod?.costPrice || 0;
           const m = (i.price - cogs) * i.quantity;
-          if (prod?.isPPOB) ppobMargin += m;
+          if (prod?.isPPOB) pPpobMargin += m;
           else pMargin += m;
         });
-        const totalCalcM = pMargin + ppobMargin;
+        const totalCalcM = pMargin + pPpobMargin;
         if (totalCalcM > 0) {
           const ratio = (tx.marginContribution || 0) / totalCalcM;
-          todayMargin += pMargin * ratio;
-          todayPPOBMargin += ppobMargin * ratio;
+          margin += pMargin * ratio;
+          ppobMargin += pPpobMargin * ratio;
         } else {
-          todayMargin += (tx.marginContribution || 0);
+          margin += (tx.marginContribution || 0);
         }
       }
     });
 
-  // Check how many items low stock
-  const lowStockCount = products.filter(p => p.stock <= p.minStock).length;
+    return { todaySales: sales, todayPPOBSales: ppobSales, todayMargin: margin, todayPPOBMargin: ppobMargin };
+  }, [rawTransactions, productMap, isGlobalAdmin, userBranchId]);
 
-  // Determine branch name for current user
+  const lowStockCount = useMemo(() => products.filter(p => p.stock <= p.minStock).length, [products]);
+
   const userBranchName = currentUser?.branchId 
     ? branches.find(b => b.id === currentUser?.branchId)?.name || 'Pusat Utama'
     : 'Pusat Utama';
 
-  const pendingUsersCount = users?.filter(u => !u.isApproved).length || 0;
-  const pendingOnlineOrdersCount = onlineOrders?.filter(o => o.status === 'PENDING').length || 0;
+  const pendingUsersCount = useMemo(() => users?.filter(u => !u.isApproved).length || 0, [users]);
+  const pendingOnlineOrdersCount = useMemo(
+    () => (rawOnlineOrders || []).filter(o => (isGlobalAdmin || o.branchId === userBranchId) && o.status === 'PENDING').length,
+    [rawOnlineOrders, isGlobalAdmin, userBranchId]
+  );
 
-  // Find expiring products (30 days)
-  const thirtyDaysFromNow = new Date();
-  thirtyDaysFromNow.setDate(thirtyDaysFromNow.getDate() + 30);
-  const expiringProducts = products.filter(p => {
-    if (!p.expiryDate || p.stock <= 0) return false;
-    return new Date(p.expiryDate) <= thirtyDaysFromNow;
-  });
+  const expiringProducts = useMemo(() => {
+    const thirtyDaysFromNow = new Date();
+    thirtyDaysFromNow.setDate(thirtyDaysFromNow.getDate() + 30);
+    return products.filter(p => {
+      if (!p.expiryDate || p.stock <= 0) return false;
+      return new Date(p.expiryDate) <= thirtyDaysFromNow;
+    });
+  }, [products]);
   
-  // Filter notifications for current user
-  const unreadNotifications = notifications?.filter(n => {
+  const unreadNotifications = useMemo(() => (rawNotifications || []).filter(n => {
+    if (!isGlobalAdmin && n.branchId !== userBranchId) return false;
     if (n.isRead) return false;
     if (n.excludeUsernames && currentUser?.username && n.excludeUsernames.includes(currentUser.username)) return false;
     if (n.targetRole) {
@@ -171,7 +212,7 @@ export default function TopBar({ onToggleSidebar, onToggleDesktopSidebar }: TopB
     }
     if (n.branchId && currentUser?.branchId && n.branchId !== currentUser.branchId) return false;
     return true;
-  }) || [];
+  }), [rawNotifications, currentUser, isGlobalAdmin, userBranchId]);
   
   const handleRefresh = async () => {
     if (isSyncing) return;
@@ -509,18 +550,7 @@ export default function TopBar({ onToggleSidebar, onToggleDesktopSidebar }: TopB
         )}
 
         {/* Clock display */}
-        <div className="flex items-center space-x-3 text-right">
-          <div className="text-[10px] font-bold tracking-wider text-gray-700 dark:text-slate-300">
-            <div className="flex items-center space-x-1 justify-end">
-              <Calendar className="w-3.5 h-3.5 text-green-700" />
-              <span>{time.toLocaleDateString('id-ID', { year: 'numeric', month: 'short', day: 'numeric' })}</span>
-            </div>
-            <div className="flex items-center space-x-1 justify-end text-gray-500 dark:text-slate-400 font-mono mt-0.5 font-semibold text-[9px]">
-              <Clock className="w-3 h-3 text-green-600" />
-              <span>{time.toLocaleTimeString('id-ID', { hour12: false })} WIB</span>
-            </div>
-          </div>
-        </div>
+        <LiveClock />
       </div>
 
       {/* Change Password Modal */}

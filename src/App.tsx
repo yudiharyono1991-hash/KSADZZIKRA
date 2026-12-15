@@ -47,7 +47,8 @@ const BukuBesarPage = lazy(() => import('./pages/BukuBesarPage'));
 
 // Komponen pembungkus untuk route yang membutuhkan otentikasi
 const ProtectedRoute = ({ children }: { children: React.ReactNode }) => {
-  const { currentUser, settings } = useAppStore();
+  const currentUser = useAppStore(state => state.currentUser);
+  const maintenanceMode = useAppStore(state => state.settings?.maintenanceMode);
   
   if (!currentUser) {
     return <Navigate to="/login" replace />;
@@ -56,7 +57,7 @@ const ProtectedRoute = ({ children }: { children: React.ReactNode }) => {
   if (currentUser.role === 'PELANGGAN') {
     return <Navigate to="/member" replace />;
   }
-  if (settings?.maintenanceMode && currentUser.role !== 'OWNER' && currentUser.role !== 'SUPERADMIN') {
+  if (maintenanceMode && currentUser.role !== 'OWNER' && currentUser.role !== 'SUPERADMIN') {
     return (
       <div className="min-h-screen bg-slate-900 flex flex-col justify-center items-center text-white p-6 text-center">
         <div className="w-16 h-16 bg-rose-500 rounded-full flex items-center justify-center mb-6">
@@ -85,7 +86,12 @@ const ProtectedRoute = ({ children }: { children: React.ReactNode }) => {
 };
 
 export default function App() {
-  const { initializeStore, fetchProducts, fetchStoreSettings, fetchOnlineOrders, isLoading, isDarkMode } = useAppStore();
+  const initializeStore = useAppStore(state => state.initializeStore);
+  const fetchProducts = useAppStore(state => state.fetchProducts);
+  const fetchStoreSettings = useAppStore(state => state.fetchStoreSettings);
+  const fetchOnlineOrders = useAppStore(state => state.fetchOnlineOrders);
+  const isLoading = useAppStore(state => state.isLoading);
+  const isDarkMode = useAppStore(state => state.isDarkMode);
 
   useEffect(() => {
     if (isDarkMode) {
@@ -173,7 +179,7 @@ export default function App() {
         // Subscribe to other tables for general sync
         const generalTables = [
           'transactions', 'expenses', 'journal_entries', 'ksa_users', 
-          'ksa_branches', 'purchase_orders', 'suppliers', 
+          'ksa_branches', 'purchase_orders', 'suppliers', 'closings',
           'zakat_records', 'zakat_distributions', 'product_categories', 'customers'
         ];
         generalTables.forEach(table => {

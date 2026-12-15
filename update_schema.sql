@@ -68,4 +68,32 @@ ADD COLUMN IF NOT EXISTS created_by TEXT,
 ADD COLUMN IF NOT EXISTS coa_id TEXT,
 ADD COLUMN IF NOT EXISTS kas_account_id TEXT;
 
+-- 14. Tambahkan kolom absensi lengkap pada tabel attendance
+ALTER TABLE public.attendance
+ADD COLUMN IF NOT EXISTS clock_out_photo_url TEXT,
+ADD COLUMN IF NOT EXISTS clock_out_latitude NUMERIC,
+ADD COLUMN IF NOT EXISTS clock_out_longitude NUMERIC,
+ADD COLUMN IF NOT EXISTS is_revised BOOLEAN DEFAULT false,
+ADD COLUMN IF NOT EXISTS correction_status TEXT,
+ADD COLUMN IF NOT EXISTS correction_reason TEXT,
+ADD COLUMN IF NOT EXISTS correction_type TEXT,
+ADD COLUMN IF NOT EXISTS requested_clock_in TIMESTAMPTZ,
+ADD COLUMN IF NOT EXISTS requested_clock_out TIMESTAMPTZ,
+ADD COLUMN IF NOT EXISTS leave_type TEXT,
+ADD COLUMN IF NOT EXISTS reviewed_by TEXT,
+ADD COLUMN IF NOT EXISTS reviewed_at TIMESTAMPTZ;
+
+-- 15. Tambahkan kolom pengaturan Zakat Infaq, PPOB, dan Password Import pada store_settings (Wajib untuk Import CSV Settings)
+ALTER TABLE public.store_settings
+ADD COLUMN IF NOT EXISTS enable_charity_zakat BOOLEAN DEFAULT false,
+ADD COLUMN IF NOT EXISTS charity_zakat_percentage NUMERIC DEFAULT 2.5,
+ADD COLUMN IF NOT EXISTS charity_title TEXT DEFAULT 'Kewajiban Zakat Niaga',
+ADD COLUMN IF NOT EXISTS charity_description TEXT DEFAULT 'Zakat Kontribusi Sebesar Rp {amount} dari transaksi ini dicadangkan untuk kaum Dhuafa.',
+ADD COLUMN IF NOT EXISTS enable_ppob_integration BOOLEAN DEFAULT false,
+ADD COLUMN IF NOT EXISTS ppob_provider_url TEXT,
+ADD COLUMN IF NOT EXISTS ppob_api_key TEXT,
+ADD COLUMN IF NOT EXISTS default_ppob_admin_fee NUMERIC DEFAULT 0,
+ADD COLUMN IF NOT EXISTS upload_password TEXT,
+ADD COLUMN IF NOT EXISTS upload_password_roles TEXT[];
+
 -- Selesai! Script ini aman dijalankan berkali-kali tanpa error.

@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import { Product, CartItem, Transaction, AuditLog, ZakatCalculation, ZakatDistribution, CurrentUser, Expense, ClosingRecord, UserRole, UserAccount, PurchaseOrder, JournalEntry, JournalSourceType, Branch, Customer, Supplier, Promo, Banner, Attendance, StoreSettings, StockMovement, OnlineOrder, ChatMessage, CoaAccount } from '../types';
+import { Product, CartItem, Transaction, AuditLog, ZakatCalculation, ZakatDistribution, CurrentUser, Expense, ClosingRecord, ShiftClosingRecord, UserRole, UserAccount, PurchaseOrder, JournalEntry, JournalSourceType, Branch, Customer, Supplier, Promo, Banner, Attendance, StoreSettings, StockMovement, OnlineOrder, ChatMessage, CoaAccount } from '../types';
 import { supabaseService, isSupabaseConfigured, uploadImageToStorage } from '../lib/supabase';
 import LZString from 'lz-string';
 
@@ -161,6 +161,7 @@ interface AppState {
   // Custom accounting features
   expenses: Expense[];
   closings: ClosingRecord[];
+  shiftClosings: ShiftClosingRecord[];
   users: UserAccount[];
   purchaseOrders: PurchaseOrder[];
   journalEntries: JournalEntry[];
@@ -299,6 +300,7 @@ interface AppState {
   getCalculatedPettyCash: () => number;
   addPettyCashDeposit: (amount: number, description: string) => void;
   addClosing: (closing: Omit<ClosingRecord, 'id' | 'timestamp' | 'createdBy'>) => void;
+  addShiftClosing: (closing: Omit<ShiftClosingRecord, 'id' | 'tenantId' | 'createdAt'>) => Promise<ShiftClosingRecord | null>;
   clearAllData: () => void;
 
   // Attendance Correction Actions
@@ -603,6 +605,12 @@ const getSavedClosings = (): ClosingRecord[] => {
   return [];
 };
 
+const getSavedShiftClosings = (): ShiftClosingRecord[] => {
+  const saved = getStorage('ksa_shift_closings');
+  if (saved && Array.isArray(saved)) { return saved as ShiftClosingRecord[]; }
+  return [];
+};
+
 const getSavedProducts = (): Product[] => {
   const saved = getStorage('ksa_products');
   if (saved) {
@@ -841,6 +849,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   isLoading: false,
   expenses: getSavedExpenses(),
   closings: getSavedClosings(),
+  shiftClosings: getSavedShiftClosings(),
   users: getSavedUsers(),
   purchaseOrders: getSavedPurchaseOrders(),
   journalEntries: getSavedJournalEntries(),
@@ -1484,14 +1493,18 @@ export const useAppStore = create<AppState>((set, get) => ({
   // Attendance
   setAttendances: (attendances) => set({ attendances }),
   clockIn: (userId, userName, photoUrl, latitude, longitude) => {
+    const now = new Date();
+    const localDate = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+    const resolvedUserId = userId || get().currentUser?.id || get().currentUser?.username || 'unknown';
     const newAtt: Attendance = {
       id: `att_${Date.now()}`,
       tenantId: get().currentUser?.tenantId || 'tenant_default',
-      userId,
+      userId: resolvedUserId,
       userName,
-      date: new Date().toISOString().split('T')[0],
-      clockIn: new Date().toISOString(),
+      date: localDate,
+      clockIn: now.toISOString(),
       status: 'PRESENT',
+      branchId: get().activeBranchId || get().currentUser?.branchId,
       photoUrl,
       latitude,
       longitude
@@ -1639,6 +1652,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     const purchaseOrdersSaved = getStorage('ksa_purchase_orders', tenantId) as PurchaseOrder[] | null;
     const expensesSaved = getStorage('ksa_expenses', tenantId) as Expense[] | null;
     const closingsSaved = getStorage('ksa_closings', tenantId) as ClosingRecord[] | null;
+    const shiftClosingsSaved = getStorage('ksa_shift_closings', tenantId) as ShiftClosingRecord[] | null;
     const auditSaved = getStorage('ksa_audit_logs', tenantId) as AuditLog[] | null;
 
     const defaultSettings: StoreSettings = settingsSaved || { tenantId, isTaxEnabled: false, taxRate: 11, businessType: 'KOPERASI', ownerWhatsapp: '', qrisEnabled: true, maxDeliveryRadiusKm: 5, storeName: '', storeAddress: '', storePhone: '' };
@@ -1673,6 +1687,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       purchaseOrders: purchaseOrdersSaved || [],
       expenses: expensesSaved || [],
       closings: closingsSaved || [],
+      shiftClosings: shiftClosingsSaved || [],
       auditLogs: auditSaved || []
     });
 
@@ -1743,6 +1758,13 @@ export const useAppStore = create<AppState>((set, get) => ({
         saveStorage('ksa_customers', remoteCustomers, tenantId);
       }
 
+      // Pull shift closings (rekonsiliasi tutup shift terpisah dari audit_logs)
+      const remoteClosings = await supabaseService.getClosings?.();
+      if (remoteClosings) {
+        set({ shiftClosings: remoteClosings });
+        saveStorage('ksa_shift_closings', remoteClosings, tenantId);
+      }
+
       get().addNotification({
         title: '✅ Sinkronisasi Selesai',
         message: `Data terbaru dari Supabase (Produk PPOB, Transaksi, Jurnal, Pengeluaran, Pelanggan) berhasil dimuat!`,
@@ -1765,8 +1787,13 @@ export const useAppStore = create<AppState>((set, get) => ({
         const merged = [...remoteUsers];
         defaultUsers.forEach((du: any) => {
           if (!merged.some(ru => ru.username === du.username)) {
-            merged.push(du);
-            supabaseService.saveUser(du);
+            // Prevent deleted dummy users from reappearing, but keep OWNER and SUPERADMIN
+            const isDeletedDummy = ['usr_1', 'usr_2', 'usr_4'].includes(du.id) && !du.isActive;
+            const isUnwantedDummy = ['usr_1', 'usr_2', 'usr_4'].includes(du.id);
+            if (!isUnwantedDummy || du.isActive) {
+              merged.push(du);
+              supabaseService.saveUser(du);
+            }
           }
         });
         set({ users: merged });
@@ -1779,6 +1806,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (!foundUser.isApproved) return 'PENDING';
 
     const authUser: CurrentUser = {
+      id: foundUser.id,
       name: foundUser.name,
       username: foundUser.username,
       role: foundUser.role,
@@ -3322,6 +3350,26 @@ export const useAppStore = create<AppState>((set, get) => ({
     get().addLog('CLOSING_PERFORMED', 'FINANCE', `Melakukan penutupan buku (${newClosing.type}) pada ${newClosing.date}. Laba Bersih: Rp ${newClosing.netProfit.toLocaleString('id-ID')}`);
   },
 
+  addShiftClosing: async (closing) => {
+    const { currentUser } = get();
+    if (!currentUser) return null;
+    const nowIso = new Date().toISOString();
+    const newShiftClosing: ShiftClosingRecord = {
+      ...closing,
+      id: `cls_shift_${Date.now()}`,
+      tenantId: currentUser.tenantId || 'tenant_default',
+      createdAt: nowIso
+    };
+    const updated = [newShiftClosing, ...(get().shiftClosings || [])];
+    set({ shiftClosings: updated });
+    saveStorage('ksa_shift_closings', updated, currentUser.tenantId);
+
+    if (isSupabaseConfigured) {
+      await supabaseService.saveClosing(newShiftClosing);
+    }
+    return newShiftClosing;
+  },
+
   clearAllData: () => {
     const tenantId = get().currentUser?.tenantId;
 
@@ -3336,6 +3384,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       zakatDistributions: [],
       expenses: [],
       closings: [],
+      shiftClosings: [],
       purchaseOrders: [],
       journalEntries: [],
       customers: [],
@@ -3352,7 +3401,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     const keysToClear = [
       'ksa_products', 'ksa_transactions', 'ksa_online_orders', 'ksa_chat_messages',
       'ksa_audit_logs', 'ksa_zakat_records', 'ksa_zakat_distributions', 'ksa_expenses',
-      'ksa_closings', 'ksa_purchase_orders', 'ksa_journal_entries', 'ksa_customers',
+      'ksa_closings', 'ksa_shift_closings', 'ksa_purchase_orders', 'ksa_journal_entries', 'ksa_customers',
       'ksa_suppliers', 'ksa_promos', 'ksa_banners', 'ksa_attendances', 'ksa_stock_movements'
     ];
 
@@ -3530,7 +3579,10 @@ export const useAppStore = create<AppState>((set, get) => ({
             const merged = [...remoteUsers];
             defaultUsers.forEach(du => {
               if (!merged.some(ru => ru.username === du.username)) {
-                merged.push(du);
+                const isUnwantedDummy = ['usr_1', 'usr_2', 'usr_4'].includes(du.id);
+                if (!isUnwantedDummy || du.isActive) {
+                  merged.push(du);
+                }
               }
             });
             set({ users: merged });
@@ -3733,6 +3785,24 @@ export const useAppStore = create<AppState>((set, get) => ({
       }, () => { }));
 
       if (!isCatalogOnly) {
+        tasks.push(runSupabaseTask('getClosings', async () => {
+          return await supabaseService.getClosings();
+        }, (remoteClosings) => {
+          if (remoteClosings && remoteClosings.length > 0) {
+            const remoteIds = new Set(remoteClosings.map((c: any) => c.id));
+            const localOnly = (get().shiftClosings || []).filter((lc) => !remoteIds.has(lc.id));
+            const merged = [...remoteClosings, ...localOnly];
+            merged.sort((a, b) => new Date(b.createdAt || b.date).getTime() - new Date(a.createdAt || a.date).getTime());
+            set({ shiftClosings: merged });
+            saveStorage('ksa_shift_closings', merged, tenantId);
+            if (localOnly.length > 0) {
+              localOnly.forEach((lc) => {
+                try { supabaseService.saveClosing(lc); } catch (e) {}
+              });
+            }
+          }
+        }));
+
         tasks.push(runSupabaseTask('getJournalEntries', async () => {
           return await supabaseService.getJournalEntries();
         }, (remoteJournals) => {
@@ -4218,6 +4288,9 @@ export const useAppStore = create<AppState>((set, get) => ({
         syncTask('branches', state.branches, async (branch) => {
           await supabaseService.saveBranch(branch);
         }),
+        syncTask('shift closings', state.shiftClosings || [], async (sc) => {
+          await supabaseService.saveClosing(sc);
+        }),
       ]);
 
       try {
@@ -4304,3 +4377,4 @@ if (typeof window !== 'undefined') {
     }
   }, 3000);
 }
+

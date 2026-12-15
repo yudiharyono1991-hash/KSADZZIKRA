@@ -135,8 +135,16 @@ export default function JurnalUmumPage() {
   };
 
 
+  const coaMap = useMemo(() => {
+    const map = new Map<string, any>();
+    (coaList || []).forEach(c => {
+      if (c?.code) map.set(c.code, c);
+    });
+    return map;
+  }, [coaList]);
+
   // Group Journals for view
-  const groupedJournals = useMemo(() => {
+  const { groupedJournals, totalDebit, totalCredit } = useMemo(() => {
     const groups: Record<string, {
       refId: string;
       date: string;
@@ -144,22 +152,36 @@ export default function JurnalUmumPage() {
       type: string;
       entries: JournalEntry[];
     }> = {};
-
-    const now = new Date();
-    const todayYear = now.getFullYear();
-    const todayMonth = now.getMonth();
-    const todayDate = now.getDate();
+    const dateFormatter = new Intl.DateTimeFormat('en-CA');
+    const dateCache = new Map<string, string>();
+    let tDebit = 0;
+    let tCredit = 0;
 
     journalEntries.forEach(entry => {
       // Abaikan entri yang rusak/kosong dari sisa pengujian lama (debit 0, kredit 0, akun kosong)
       if (!entry.account && !entry.debit && !entry.credit) return;
 
-      const entryDateObj = new Date(entry.date);
-      if (isNaN(entryDateObj.getTime())) return; // invalid date
+      let txDate = '';
+      if (typeof entry.date === 'string') {
+        const cached = dateCache.get(entry.date);
+        if (cached !== undefined) {
+          txDate = cached;
+        } else {
+          const entryDateObj = new Date(entry.date);
+          txDate = isNaN(entryDateObj.getTime()) ? '' : dateFormatter.format(entryDateObj);
+          dateCache.set(entry.date, txDate);
+        }
+      } else {
+        const entryDateObj = new Date(entry.date);
+        txDate = isNaN(entryDateObj.getTime()) ? '' : dateFormatter.format(entryDateObj);
+      }
 
-      const txDate = entryDateObj.toLocaleDateString('en-CA');
+      if (!txDate) return; // invalid date
       if (startDate && txDate < startDate) return;
       if (endDate && txDate > endDate) return;
+
+      tDebit += (entry.debit || 0);
+      tCredit += (entry.credit || 0);
 
       const ref = entry.referenceId || `UNCATEGORIZED_${entry.id}`;
       if (!groups[ref]) {
@@ -174,19 +196,20 @@ export default function JurnalUmumPage() {
       groups[ref].entries.push(entry);
     });
 
-    return Object.values(groups).sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+    const sorted = Object.values(groups).sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+    return { groupedJournals: sorted, totalDebit: Math.round(tDebit), totalCredit: Math.round(tCredit) };
   }, [journalEntries, startDate, endDate]);
 
-  const totalDebit = groupedJournals.reduce((sum, g) => sum + g.entries.reduce((s, e) => s + (e.debit || 0), 0), 0);
-  const totalCredit = groupedJournals.reduce((sum, g) => sum + g.entries.reduce((s, e) => s + (e.credit || 0), 0), 0);
-
   const totalPages = Math.ceil(groupedJournals.length / itemsPerPage);
-  const paginatedJournals = groupedJournals.slice((currentPage - 1) * itemsPerPage, currentPage * itemsPerPage);
+  const paginatedJournals = useMemo(
+    () => groupedJournals.slice((currentPage - 1) * itemsPerPage, currentPage * itemsPerPage),
+    [groupedJournals, currentPage, itemsPerPage]
+  );
 
   const getAccountName = (codeOrFullName: string) => {
     if (!codeOrFullName || !codeOrFullName.trim()) return "Tidak Diketahui / Kosong";
     const code = codeOrFullName.includes(' - ') ? codeOrFullName.split(' - ')[0].trim() : codeOrFullName.trim();
-    const coa = coaList.find(c => c.code === code || c.code === codeOrFullName);
+    const coa = coaMap.get(code) || coaMap.get(codeOrFullName);
     return coa ? `${coa.code} - ${coa.name}` : codeOrFullName;
   };
 

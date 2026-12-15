@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useMemo } from 'react';
 import { useBranchData } from '../hooks/useBranchData';
 import { History, Search, Printer, CheckCircle, XOctagon, Download, Bluetooth, Calendar, FileText, CreditCard } from 'lucide-react';
 import * as XLSX from 'xlsx';
@@ -30,51 +30,59 @@ export default function KasirRiwayatPage() {
   const [currentPage, setCurrentPage] = useState(1);
   const itemsPerPage = 20;
 
+  const productMap = useMemo(() => new Map((products || []).map((p: any) => [p.id, p])), [products]);
+  const customerMap = useMemo(() => new Map((customers || []).map((c: any) => [c.id, c])), [customers]);
+
   // Ambil transaksi berdasarkan filter
-  const myTransactions = transactions.filter(tx => {
+  const myTransactions = useMemo(() => transactions.filter(tx => {
     const txDate = tx.timestamp.split('T')[0];
     const isDateMatch = (!startDate || txDate >= startDate) && (!endDate || txDate <= endDate);
 
     // Kasir hanya lihat transaksinya sendiri; Manager/Admin Cabang lihat semua di cabangnya; Owner lihat semua
     const isCashier = currentUser?.role === 'CASHIER';
-    const isBranchManager = currentUser?.role === 'MANAGER' || currentUser?.role === 'ADMIN';
     const isMyTx = isCashier ? tx.cashierName === currentUser?.name : true;
     const matchesBranch = !activeBranchId || tx.branchId === activeBranchId || !tx.branchId;
     return isDateMatch && isMyTx && matchesBranch;
-  });
+  }), [transactions, startDate, endDate, currentUser?.role, currentUser?.name, activeBranchId]);
 
-  const uniqueCashiers = Array.from(new Set(myTransactions.map(tx => tx.cashierName))).filter(Boolean);
+  const uniqueCashiers = useMemo(
+    () => Array.from(new Set(myTransactions.map(tx => tx.cashierName))).filter(Boolean),
+    [myTransactions]
+  );
 
-  const filteredTx = myTransactions.filter(tx => {
+  const filteredTx = useMemo(() => myTransactions.filter(tx => {
     const matchSearch = (tx.invoiceNo || '').toLowerCase().includes(searchTerm.toLowerCase());
     const matchCashier = cashierFilter === 'ALL' || tx.cashierName === cashierFilter;
     let matchType = true;
     
     if (txTypeFilter === 'FISIK') {
       matchType = tx.items?.some((it: any) => {
-        const p = products?.find((prod: any) => prod.id === it.productId);
+        const p = productMap.get(it.productId);
         return p && !p.isPPOB;
       }) || false;
     } else if (txTypeFilter === 'PPOB') {
       matchType = tx.items?.some((it: any) => {
-        const p = products?.find((prod: any) => prod.id === it.productId);
+        const p = productMap.get(it.productId);
         return p && p.isPPOB;
       }) || false;
     }
 
     return matchSearch && matchType && matchCashier;
-  });
+  }), [myTransactions, searchTerm, cashierFilter, txTypeFilter, productMap]);
 
   const totalPages = Math.ceil(filteredTx.length / itemsPerPage);
-  const paginatedTx = filteredTx.slice((currentPage - 1) * itemsPerPage, currentPage * itemsPerPage);
+  const paginatedTx = useMemo(
+    () => filteredTx.slice((currentPage - 1) * itemsPerPage, currentPage * itemsPerPage),
+    [filteredTx, currentPage, itemsPerPage]
+  );
 
-  const kasbonHistory = [
+  const kasbonHistory = useMemo(() => [
     ...transactions.filter(tx => tx.paymentMethod === 'KASBON').map(tx => ({
       id: tx.id,
       date: tx.timestamp,
       type: 'PURCHASE',
       invoiceNo: tx.invoiceNo,
-      customerName: tx.customerName || (tx.customerId ? customers.find(c => c.id === tx.customerId)?.name : undefined) || 'Umum',
+      customerName: tx.customerName || (tx.customerId ? customerMap.get(tx.customerId)?.name : undefined) || 'Umum',
       cashierName: tx.cashierName,
       amount: tx.totalAmount,
       originalTx: tx,
@@ -89,17 +97,20 @@ export default function KasirRiwayatPage() {
       amount: kp.amountPaid,
       originalRecord: kp,
     }))
-  ].sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+  ].sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime()), [transactions, kasbonPayments, customerMap]);
 
-  const filteredKasbonHistory = kasbonHistory.filter(h => {
+  const filteredKasbonHistory = useMemo(() => kasbonHistory.filter(h => {
     const hDate = h.date.split('T')[0];
     const isDateMatch = (!startDate || hDate >= startDate) && (!endDate || hDate <= endDate);
     const searchMatch = (h.customerName || '').toLowerCase().includes(searchTerm.toLowerCase()) || (h.invoiceNo || '').toLowerCase().includes(searchTerm.toLowerCase());
     return isDateMatch && searchMatch;
-  });
+  }), [kasbonHistory, startDate, endDate, searchTerm]);
 
   const totalPagesKasbon = Math.ceil(filteredKasbonHistory.length / itemsPerPage);
-  const paginatedKasbon = filteredKasbonHistory.slice((currentPage - 1) * itemsPerPage, currentPage * itemsPerPage);
+  const paginatedKasbon = useMemo(
+    () => filteredKasbonHistory.slice((currentPage - 1) * itemsPerPage, currentPage * itemsPerPage),
+    [filteredKasbonHistory, currentPage, itemsPerPage]
+  );
 
   const handleExportExcel = () => {
     // We export filteredTx (all data matching filter, not just the paginated slice)

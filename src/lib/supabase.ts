@@ -1,15 +1,24 @@
 import { createClient } from '@supabase/supabase-js';
 
 // Retrieve Supabase environment variables or use hardcoded fallbacks
-let SUPABASE_URL = (import.meta as any).env?.VITE_SUPABASE_URL || 'https://cfhweciblqjpnhqoabvh.supabase.co';
-let SUPABASE_ANON_KEY = (import.meta as any).env?.VITE_SUPABASE_ANON_KEY || 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImNmaHdlY2libHFqcG5ocW9hYnZoIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTAxMDkyNzIsImV4cCI6MjEwNTY4NTI3Mn0.D_EAlpQehmG2cxWdjVxTF3RhFxUxy6Lb_aWMlbv3ur4';
+let SUPABASE_URL = (import.meta as any).env?.VITE_SUPABASE_URL || 'https://stiatomaelzrptazayml.supabase.co';
+if (SUPABASE_URL && SUPABASE_URL.includes('bwcddvdjqszrhzqwzikif')) {
+  SUPABASE_URL = SUPABASE_URL.replace('bwcddvdjqszrhzqwzikif', 'bwcddvdjqsrhzqwzikif');
+}
+let SUPABASE_ANON_KEY = (import.meta as any).env?.VITE_SUPABASE_ANON_KEY || 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InN0aWF0b21hZWx6cnB0YXpheW1sIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODI4NjUyMjQsImV4cCI6MjA5ODQ0MTIyNH0.9vkvEYp1BFcIdkt1YSx87K6zlVkZUrmd1xLPpHmILn0';
 
 // Try to override with User Settings if available
 try {
   const savedSettings = localStorage.getItem('ksa_settings');
   if (savedSettings) {
     const parsed = JSON.parse(savedSettings);
-    if (parsed.supabaseUrl) SUPABASE_URL = parsed.supabaseUrl;
+    if (parsed.supabaseUrl) {
+      if (parsed.supabaseUrl.includes('bwcddvdjqszrhzqwzikif')) {
+        parsed.supabaseUrl = parsed.supabaseUrl.replace('bwcddvdjqszrhzqwzikif', 'bwcddvdjqsrhzqwzikif');
+        try { localStorage.setItem('ksa_settings', JSON.stringify(parsed)); } catch (e) { }
+      }
+      SUPABASE_URL = parsed.supabaseUrl;
+    }
     if (parsed.supabaseAnonKey) SUPABASE_ANON_KEY = parsed.supabaseAnonKey;
   }
 } catch (e) { }
@@ -577,6 +586,30 @@ export const supabaseService = {
     }
   },
 
+  async deleteAuditLogs(startDateStr: string, endDateStr: string): Promise<boolean> {
+    if (!supabase) return false;
+    try {
+      const tenantId = this.getTenantId();
+      let query = supabase
+        .from('audit_logs')
+        .delete()
+        .gte('timestamp', startDateStr)
+        .lte('timestamp', endDateStr);
+
+      query = tenantId === 'tenant_default'
+        ? query.or(`tenant_id.is.null,tenant_id.eq.${tenantId}`)
+        : query.eq('tenant_id', tenantId);
+
+      const { error } = await query;
+      if (error) throw error;
+      logSync(`Deleted audit logs from ${startDateStr} to ${endDateStr}.`);
+      return true;
+    } catch (err: any) {
+      logSync(`Failed to delete audit logs: ${err.message}`, true);
+      return false;
+    }
+  },
+
   // Zakat Calculations API
   async getZakatRecords(): Promise<any[] | null> {
     if (!supabase) return null;
@@ -848,25 +881,31 @@ export const supabaseService = {
   },
 
 
-  // Closings API
+  // Closings API (Rekap Tutup Shift Kasir terpisah dari audit_logs)
   async getClosings(): Promise<any[] | null> {
     if (!supabase) return null;
     try {
-      const { data, error } = await supabase.from('closings').select('*').order('created_at', { ascending: false });
+      const tenantId = this.getTenantId();
+      let query = supabase.from('closings').select('*').order('created_at', { ascending: false });
+      query = tenantId === 'tenant_default'
+        ? query.or(`tenant_id.is.null,tenant_id.eq.${tenantId}`)
+        : query.eq('tenant_id', tenantId);
+      const { data, error } = await query;
       if (error) throw error;
-      return data.map((c: any) => ({
+      return (data || []).map((c: any) => ({
         id: c.id,
-        tenantId: c.tenant_id,
+        tenantId: c.tenant_id || 'tenant_default',
         date: c.date,
         shiftName: c.shift_name,
         cashierName: c.cashier_name,
-        totalExpected: Number(c.total_expected),
-        totalActual: Number(c.total_actual),
-        difference: Number(c.difference),
-        transactionsCount: Number(c.transactions_count),
-        expensesTotal: Number(c.expenses_total),
-        notes: c.notes,
-        branchId: c.branch_id
+        totalExpected: Number(c.total_expected || 0),
+        totalActual: Number(c.total_actual || 0),
+        difference: Number(c.difference || 0),
+        transactionsCount: Number(c.transactions_count || 0),
+        expensesTotal: Number(c.expenses_total || 0),
+        notes: c.notes || '',
+        branchId: c.branch_id || undefined,
+        createdAt: c.created_at || c.date || new Date().toISOString()
       }));
     } catch (err: any) {
       logSync(`Failed to fetch closings: ${err.message}`, true);
@@ -877,19 +916,21 @@ export const supabaseService = {
   async saveClosing(closing: any): Promise<boolean> {
     if (!supabase) return false;
     try {
-      const payload = {
+      const tenantId = this.getTenantId();
+      const payload: any = {
         id: closing.id,
-        tenant_id: closing.tenantId || this.getTenantId(),
+        tenant_id: closing.tenantId || tenantId,
         date: closing.date,
         shift_name: closing.shiftName,
         cashier_name: closing.cashierName,
-        total_expected: Number(closing.totalExpected),
-        total_actual: Number(closing.totalActual),
-        difference: Number(closing.difference),
-        transactions_count: Number(closing.transactionsCount),
-        expenses_total: Number(closing.expensesTotal),
-        notes: closing.notes,
-        branch_id: closing.branchId || null
+        total_expected: Number(closing.totalExpected || 0),
+        total_actual: Number(closing.totalActual || 0),
+        difference: Number(closing.difference || 0),
+        transactions_count: Number(closing.transactionsCount || 0),
+        expenses_total: Number(closing.expensesTotal || 0),
+        notes: closing.notes || '',
+        branch_id: closing.branchId || null,
+        created_at: closing.createdAt || new Date().toISOString()
       };
       const { error } = await supabase.from('closings').upsert(payload);
       if (error) throw error;

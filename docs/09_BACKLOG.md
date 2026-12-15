@@ -16,6 +16,8 @@
 | HF.6 | Penambahan kolom target_invoice_nos pada kasbon_payments Supabase | 🟢 Done |
 | HF.7 | Konfigurasi bucket Supabase (store-assets) untuk upload banner promo | 🟢 Done |
 | HF.8 | Koreksi penyesuaian Kas Kecil (1102) otomatis dengan saldo laci fisik shift terakhir 30 Sep 2026 | 🟢 Done |
+| HF.9 | Perbaikan bug Struktur Organisasi (mencegah kemunculan user dummy yang dihapus) & proteksi akun Owner default | 🟢 Done |
+| HF.10 | Perbaikan sinkronisasi Absensi (penambahan missing columns di Supabase) dan filter role ADMIN di HR Management | 🟢 Done |
 
 ---
 

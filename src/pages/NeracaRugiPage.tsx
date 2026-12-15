@@ -23,6 +23,43 @@ import {
   ArrowRight
 } from 'lucide-react';
 
+const jakartaDateFormatter = new Intl.DateTimeFormat('fr-CA', {
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  timeZone: 'Asia/Jakarta'
+});
+
+const getDateFromTimestamp = (isoString: string | Date | number | undefined) => {
+  if (!isoString) return '';
+  const d = new Date(isoString);
+  if (isNaN(d.getTime())) return String(isoString).split('T')[0];
+  return jakartaDateFormatter.format(d);
+};
+
+const getCachedDate = (raw: string | Date | number | undefined, cache: Map<string, string>): string => {
+  if (!raw) return '';
+  if (typeof raw === 'string') {
+    const cached = cache.get(raw);
+    if (cached !== undefined) return cached;
+    const formatted = getDateFromTimestamp(raw);
+    cache.set(raw, formatted);
+    return formatted;
+  }
+  return getDateFromTimestamp(raw);
+};
+
+const getLocalDateString = (offsetDays = 0) => {
+  const d = new Date();
+  if (offsetDays !== 0) {
+    d.setDate(d.getDate() + offsetDays);
+  }
+  return jakartaDateFormatter.format(d);
+};
+
+const roundRp = (val: number) => Math.round(Number(val) || 0);
+const formatRp = (val: number) => Math.round(Number(val) || 0).toLocaleString('id-ID');
+
 export default function NeracaRugiPage() {
   const navigate = useNavigate();
   const { transactions, products, expenses, journalEntries, currentUser, activeBranchId, branches, addLog, addNotification, settings, customers } = useBranchData();
@@ -31,25 +68,6 @@ export default function NeracaRugiPage() {
   const reportRef = useRef<HTMLDivElement>(null);
   const isOwner = currentUser?.role === 'OWNER' || currentUser?.role === 'SUPERADMIN' || currentUser?.role === 'PENGURUS';
   const isReadOnlyRole = !isOwner && currentUser?.role !== 'MANAGER';
-
-  // WIB (Asia/Jakarta) Date Initialization
-
-  const getDateFromTimestamp = (isoString: string | Date | number | undefined) => {
-    if (!isoString) return '';
-    const d = new Date(isoString);
-    if (isNaN(d.getTime())) return String(isoString).split('T')[0];
-    const formatter = new Intl.DateTimeFormat('fr-CA', { year: 'numeric', month: '2-digit', day: '2-digit', timeZone: 'Asia/Jakarta' });
-    return formatter.format(d);
-  };
-
-  const getLocalDateString = (offsetDays = 0) => {
-    const d = new Date();
-    if (offsetDays !== 0) {
-      d.setDate(d.getDate() + offsetDays);
-    }
-    const formatter = new Intl.DateTimeFormat('fr-CA', { year: 'numeric', month: '2-digit', day: '2-digit', timeZone: 'Asia/Jakarta' });
-    return formatter.format(d);
-  };
 
   const [startDate, setStartDate] = useState(() => {
     const d = new Date();
@@ -64,67 +82,89 @@ export default function NeracaRugiPage() {
   const [currentPage, setCurrentPage] = useState(1);
   const itemsPerPage = 10;
 
-  // Calculate historical debt dynamically for audit-readiness
+  const coaMap = useMemo(() => {
+    const map = new Map<string, any>();
+    (coaList || []).forEach((c: any) => {
+      if (c?.code) map.set(c.code, c);
+    });
+    return map;
+  }, [coaList]);
+
+  const productMap = useMemo(() => new Map((products || []).map((p: any) => [p.id, p])), [products]);
+
+  // Calculate historical debt dynamically in O(C + T + J) without nested loops
   const customerData = useMemo(() => {
+    const dateCache = new Map<string, string>();
+    const txById = new Map<string, any>();
+    const txStats = new Map<string, { lastActivityDate: string | null; hadActivityThisMonth: boolean }>();
+    const jeStats = new Map<string, { futureDebits: number; futureCredits: number; hadActivityThisMonth: boolean; lastActivityDate: string | null }>();
+
+    (transactions || []).forEach(tx => {
+      if (!tx) return;
+      txById.set(tx.id, tx);
+      if (tx.customerId && tx.paymentMethod === 'KASBON') {
+        const entry = txStats.get(tx.customerId) || { lastActivityDate: null, hadActivityThisMonth: false };
+        if (!entry.lastActivityDate || tx.timestamp > entry.lastActivityDate) {
+          entry.lastActivityDate = tx.timestamp;
+        }
+        const txDateOnly = getCachedDate(tx.timestamp, dateCache);
+        if (txDateOnly >= startDate && txDateOnly <= endDate) {
+          entry.hadActivityThisMonth = true;
+        }
+        txStats.set(tx.customerId, entry);
+      }
+    });
+
+    (journalEntries || []).forEach(je => {
+      if (!je) return;
+      const jeDateOnly = getCachedDate(je.date, dateCache);
+
+      if (je.referenceType === 'MANUAL' && je.referenceId) {
+        const entry = jeStats.get(je.referenceId) || { futureDebits: 0, futureCredits: 0, hadActivityThisMonth: false, lastActivityDate: null };
+        if (!entry.lastActivityDate || je.date > entry.lastActivityDate) {
+          entry.lastActivityDate = je.date;
+        }
+        if (jeDateOnly >= startDate && jeDateOnly <= endDate) {
+          entry.hadActivityThisMonth = true;
+        }
+        jeStats.set(je.referenceId, entry);
+      }
+
+      const accLower = je.account ? je.account.toLowerCase() : '';
+      const isPiutang = je.account === 'PIUTANG_DAGANG' || accLower.includes('piutang') || je.account === '1-1030';
+      if (isPiutang) {
+        let relatedCustId: string | undefined;
+        if (je.referenceType === 'AUTO_TRANSAKSI') {
+          relatedCustId = txById.get(je.referenceId)?.customerId;
+        } else if (je.referenceType === 'MANUAL') {
+          relatedCustId = je.referenceId;
+        }
+
+        if (relatedCustId) {
+          const entry = jeStats.get(relatedCustId) || { futureDebits: 0, futureCredits: 0, hadActivityThisMonth: false, lastActivityDate: null };
+          if (jeDateOnly > endDate) {
+            entry.futureDebits += (Number(je.debit) || 0);
+            entry.futureCredits += (Number(je.credit) || 0);
+          } else if (jeDateOnly >= startDate && jeDateOnly <= endDate) {
+            entry.hadActivityThisMonth = true;
+          }
+          jeStats.set(relatedCustId, entry);
+        }
+      }
+    });
+
     return (customers || []).map(c => {
-      let futureDebits = 0;
-      let futureCredits = 0;
-      let hadActivityThisMonth = false;
-      let lastActivityDate: string | null = null;
+      const tStat = txStats.get(c.id);
+      const jStat = jeStats.get(c.id);
+      const futureDebits = jStat?.futureDebits || 0;
+      const futureCredits = jStat?.futureCredits || 0;
+      const hadActivityThisMonth = Boolean(tStat?.hadActivityThisMonth || jStat?.hadActivityThisMonth);
+      let lastActivityDate = tStat?.lastActivityDate || null;
+      if (jStat?.lastActivityDate && (!lastActivityDate || jStat.lastActivityDate > lastActivityDate)) {
+        lastActivityDate = jStat.lastActivityDate;
+      }
 
-      // 1. Direct check from POS Transactions (Most robust for Kasbon sales)
-      (transactions || []).forEach(tx => {
-        if (tx.customerId === c.id && tx.paymentMethod === 'KASBON') {
-          if (!lastActivityDate || tx.timestamp > lastActivityDate) {
-            lastActivityDate = tx.timestamp;
-          }
-          const txDateOnly = getDateFromTimestamp(tx.timestamp);
-          if (txDateOnly >= startDate && txDateOnly <= endDate) {
-            hadActivityThisMonth = true;
-          }
-        }
-      });
-
-      // 2. Journal Entries check (For manual payments/adjustments)
-      (journalEntries || []).forEach(je => {
-        // Also update date for manual payments
-        if (je.referenceType === 'MANUAL' && je.referenceId === c.id) {
-          if (!lastActivityDate || je.date > lastActivityDate) {
-            lastActivityDate = je.date;
-          }
-          const jeDateOnlyManual = getDateFromTimestamp(je.date);
-          if (jeDateOnlyManual >= startDate && jeDateOnlyManual <= endDate) {
-            hadActivityThisMonth = true;
-          }
-        }
-
-        const isPiutang = je.account === 'PIUTANG_DAGANG' || (je.account && (je.account.toLowerCase().includes('piutang') || je.account === '1-1030'));
-        if (isPiutang) {
-          let isRelated = false;
-          if (je.referenceType === 'AUTO_TRANSAKSI') {
-            const tx = (transactions || []).find(t => t.id === je.referenceId);
-            if (tx && tx.customerId === c.id) isRelated = true;
-          } else if (je.referenceType === 'MANUAL') {
-            if (je.referenceId === c.id) isRelated = true;
-          }
-
-          if (isRelated) {
-            const jeDateOnly = getDateFromTimestamp(je.date);
-            if (jeDateOnly > endDate) {
-              // Revert transactions that happened AFTER the endDate
-              futureDebits += (Number(je.debit) || 0);
-              futureCredits += (Number(je.credit) || 0);
-            } else if (jeDateOnly >= startDate && jeDateOnly <= endDate) {
-              // Ensure hadActivityThisMonth is set if there is related piutang activity
-              hadActivityThisMonth = true;
-            }
-          }
-        }
-      });
-
-      // Current balance minus additions after endDate plus payments after endDate
-      const historicalDebt = (Number(c.debtAmount) || 0) - futureDebits + futureCredits;
-      
+      const historicalDebt = roundRp((Number(c.debtAmount) || 0) - futureDebits + futureCredits);
       return { ...c, historicalDebt, hadActivityThisMonth, lastActivityDate };
     });
   }, [customers, journalEntries, transactions, startDate, endDate]);
@@ -192,84 +232,41 @@ export default function NeracaRugiPage() {
     localStorage.setItem('ksa_neraca_auto_balanced', String(isAutoBalanced));
   }, [isAutoBalanced]);
 
-  // Calculations for Laba Rugi (Profit & Loss) inside the filtered timeframe
-  const filteredTransactions = (transactions || []).filter(tx => {
-    if (!tx || !tx.timestamp) return false;
-    // Exclude voided transactions from financial reports
-    if (tx.isVoided) return false;
-    const txDate = getDateFromTimestamp(tx.timestamp);
-    return txDate >= startDate && txDate <= endDate;
-  });
-
-  const filteredAllExpenses = (expenses || []).filter(exp => {
-    if (!exp || !exp.date) return false;
-    const expDate = getDateFromTimestamp(exp.date);
-    return expDate >= startDate && expDate <= endDate;
-  });
-
   // === MASTER KEYWORD MAP: sesuai arahan Pak Grandis (INPUT JURNAL KAS KECIL.pdf) ===
-  // Semua kata kunci yang BUKAN beban operasional - fungsi ini mengembalikan TRUE jika bukan beban
   const isInventoryExpense = (exp: any) => {
     const acc = (exp.coaId || '').toLowerCase();
     const desc = (exp.description || '').toLowerCase();
 
-    // --- STEP 1: CEK DESKRIPSI TERLEBIH DAHULU (Berlaku untuk SEMUA data, termasuk data lama) ---
-    // 1a. Pembelian Stok / Persediaan → ke Persediaan Unit Toko (ASSET)
-    if (acc.includes('1110') || acc.includes('1109') || acc.includes('1110') || acc.includes('persediaan')) return true;
+    if (acc.includes('1110') || acc.includes('1109') || acc.includes('persediaan')) return true;
     if (desc.includes('persediaan') || desc.includes('kulakan')) return true;
     if (desc.includes('stok') && !desc.includes('stok opname')) return true;
     if ((desc.includes('belanja') || desc.includes('beli ')) && !desc.includes('bensin') && !desc.includes('listrik') && !desc.includes('air')) return true;
-    // Produk spesifik yang sering dibeli sebagai persediaan
     if (desc.includes('telur') || desc.includes('cadar') || desc.includes('roti') || desc.includes('cimory') || desc.includes('sosis') || desc.includes('basreng') || desc.includes('snack') || desc.includes('minuman') || desc.includes('aqua') || desc.includes('indomaret') || desc.includes('alfagift') || desc.includes('sales ') || desc.includes('wings') || desc.includes('pokka') || desc.includes('tango') || desc.includes('permen') || desc.includes('croisant') || desc.includes('crois') || desc.includes('donasin') || desc.includes('kontak') || desc.includes('setor roti') || desc.includes('crystal') || desc.includes('indogrosir') || desc.includes('indomart') || desc.includes('stop kontak') || desc.includes('kopi') || desc.includes('pisang') || desc.includes('plastik')) return true;
-
-    // 1b. Tarik Tunai / Transfer → ke Bank BSI (ASSET)
     if (desc.includes('tarik tunai') || desc.includes('tarik uang') || desc.includes('kembalian transfer') || desc.includes('nominal transfer') || desc.includes('transfer bank') || desc.includes('setor transfer')) return true;
-
-    // 1c. Talangan COD Paket → ke Piutang Qardh (ASSET)
     if (desc.includes('talang') || desc.includes('paket cod') || desc.includes('cod paket') || desc.includes('paket ksa') || desc.includes('paket cs')) return true;
-
-    // 1d. Setor IPL / Bayar IPL → ke Titipan IPL (LIABILITY)
     if (desc.includes('setor ipl') || desc.includes('bayar ipl') || desc.includes('setoripl')) return true;
-
-    // 1e. Simpanan → ke Simpanan Pokok/Wajib (LIABILITY)
     if (desc.includes('simpanan pokok') || desc.includes('simpanan wajib')) return true;
-
-    // 1f. Angsuran Pembiayaan → ke Angsuran Anggota Kopsyah (LIABILITY)
     if (desc.includes('angsuran pembiayaan') || desc.includes('cicilan anggota')) return true;
-
-    // 1g. Setor Mainan / Setor lainnya yang bukan beban
     if (desc.includes('setor mainan') || desc.includes('mainan')) return true;
 
-    // --- STEP 2: CEK KATEGORI COA (untuk data baru yang COA-nya sudah benar) ---
-    const coa = coaList?.find((c: any) => c.code === exp.coaId);
+    const coa = coaMap.get(exp.coaId);
     if (coa) {
-      if (coa.category === 'ASSET') return true;          // Aset → bukan beban
-      if (coa.category === 'LIABILITY') return true;      // Kewajiban → bukan beban
-      if (coa.category === 'EQUITY') return true;         // Ekuitas → bukan beban
-      if (coa.category === 'REVENUE') return false;       // Pendapatan → handled by isOtherIncome
-      if (coa.category === 'EXPENSE') return false;       // Beban → ya, ini beban operasional
+      if (coa.category === 'ASSET') return true;
+      if (coa.category === 'LIABILITY') return true;
+      if (coa.category === 'EQUITY') return true;
+      if (coa.category === 'REVENUE') return false;
+      if (coa.category === 'EXPENSE') return false;
     }
 
-    // 2. Transaksi stok
     if (exp.kasAccountId && (exp.kasAccountId.startsWith('1110') || exp.kasAccountId.startsWith('1109'))) return true;
-
-    // --- STEP 3: Fallback - jika tidak ada COA terdaftar dan tidak ada keyword →  anggap beban ---
     return false;
   };
   
   const isInventoryJournal = (j: any) => {
     const acc = j.account?.toLowerCase() || '';
     const desc = j.description?.toLowerCase() || '';
-    
-    // Cegah uang masuk ke Kas / Bank tercatat sebagai Persediaan
-    if (acc.includes('kas') || acc.includes('1102') || acc.includes('1101') || acc.includes('1103') || acc.includes('1020')) {
-      return false;
-    }
-    
-    // Cegah pelunasan piutang pelanggan tercatat sebagai Persediaan
-    if (desc.includes('bayar belanja') || desc.includes('pelunasan') || desc.includes('piutang')) {
-      return false;
-    }
+    if (acc.includes('kas') || acc.includes('1102') || acc.includes('1101') || acc.includes('1103') || acc.includes('1020')) return false;
+    if (desc.includes('bayar belanja') || desc.includes('pelunasan') || desc.includes('piutang')) return false;
 
     return (j.referenceType === 'AUTO_BEBAN' || j.referenceType === 'MANUAL') && Number(j.debit) > 0 && (
       acc.includes('persediaan') ||
@@ -287,67 +284,78 @@ export default function NeracaRugiPage() {
 
   const isOtherIncome = (exp: any) => {
     if ((Number(exp.amount) || 0) >= 0) return false;
-    
-    const coa = coaList?.find((c: any) => c.code === exp.coaId);
+    const coa = coaMap.get(exp.coaId);
     if (coa) {
       if (coa.category === 'REVENUE' || coa.category === 'EXPENSE') return true;
       if (coa.category === 'ASSET' || coa.category === 'LIABILITY' || coa.category === 'EQUITY') return false;
     }
-    
-    // Legacy fallback
     const desc = (exp.description || '').toLowerCase();
     if (desc.includes('ipl') || desc.includes('titipan') || desc.includes('simpanan')) return false;
     return true;
   };
 
-  const filteredExpenses = useMemo(() => filteredAllExpenses.filter(exp => (Number(exp.amount) || 0) >= 0 && !isInventoryExpense(exp)), [filteredAllExpenses, coaList]);
-  const filteredOtherIncome = useMemo(() => filteredAllExpenses.filter(exp => isOtherIncome(exp)), [filteredAllExpenses, coaList]);
-
-  const productMap = useMemo(() => new Map((products || []).map((p: any) => [p.id, p])), [products]);
-
+  // Single-pass aggregation for Transactions (both Period and All-Time up to endDate)
   const {
     periodPhysicalRevenue,
     periodPpobRevenue,
     periodPhysicalHPP,
-    periodPpobHPP
+    periodPpobHPP,
+    allTimeTransactionsRevenue,
+    allTimeTransactionsHPP
   } = useMemo(() => {
+    const dateCache = new Map<string, string>();
     let pPhysRev = 0;
     let pPpobRev = 0;
     let pPhysHpp = 0;
     let pPpobHpp = 0;
+    let allRev = 0;
+    let allHpp = 0;
 
-    filteredTransactions.forEach(tx => {
+    (transactions || []).forEach(tx => {
+      if (!tx || !tx.timestamp || tx.isVoided) return;
+      const txDate = getCachedDate(tx.timestamp, dateCache);
+      if (txDate > endDate) return;
+
+      const txTotal = Number(tx.totalAmount) || 0;
+      allRev += txTotal;
+
+      const inPeriod = txDate >= startDate;
       let itemPhysRev = 0;
       let itemPpobRev = 0;
 
       (tx.items || []).forEach(it => {
+        const qty = Number(it.quantity) || 0;
         let cp = Number(it.costPrice || 0);
         const productData = productMap.get(it.productId);
-        
-        if (!cp && productData) {
-          const isBox = it.productName?.toLowerCase().includes('(box)');
-          cp = isBox ? Number(productData.boxCostPrice || 0) : Number(productData.costPrice || 0);
-        }
+        const itemHppRaw = cp * qty;
+        allHpp += itemHppRaw;
 
-        const itemRevenue = (Number(it.price) || 0) * (Number(it.quantity) || 0);
-        let itemHpp = cp * (Number(it.quantity) || 0);
-
-        if (productData?.isPPOB) {
-          itemPpobRev += itemRevenue;
-          pPpobHpp += itemHpp;
-        } else {
-          itemPhysRev += itemRevenue;
-          pPhysHpp += itemHpp;
+        if (inPeriod) {
+          if (!cp && productData) {
+            const isBox = it.productName?.toLowerCase().includes('(box)');
+            cp = isBox ? Number(productData.boxCostPrice || 0) : Number(productData.costPrice || 0);
+          }
+          const itemRevenue = (Number(it.price) || 0) * qty;
+          const itemHpp = cp * qty;
+          if (productData?.isPPOB) {
+            itemPpobRev += itemRevenue;
+            pPpobHpp += itemHpp;
+          } else {
+            itemPhysRev += itemRevenue;
+            pPhysHpp += itemHpp;
+          }
         }
       });
 
-      const itemSum = itemPhysRev + itemPpobRev;
-      if (itemSum > 0) {
-        const physShare = Math.round((Number(tx.totalAmount) || 0) * (itemPhysRev / itemSum));
-        pPhysRev += physShare;
-        pPpobRev += ((Number(tx.totalAmount) || 0) - physShare);
-      } else {
-        pPhysRev += (Number(tx.totalAmount) || 0);
+      if (inPeriod) {
+        const itemSum = itemPhysRev + itemPpobRev;
+        if (itemSum > 0) {
+          const physShare = Math.round(txTotal * (itemPhysRev / itemSum));
+          pPhysRev += physShare;
+          pPpobRev += (txTotal - physShare);
+        } else {
+          pPhysRev += txTotal;
+        }
       }
     });
 
@@ -355,92 +363,214 @@ export default function NeracaRugiPage() {
       periodPhysicalRevenue: pPhysRev,
       periodPpobRevenue: pPpobRev,
       periodPhysicalHPP: pPhysHpp,
-      periodPpobHPP: pPpobHpp
+      periodPpobHPP: pPpobHpp,
+      allTimeTransactionsRevenue: allRev,
+      allTimeTransactionsHPP: allHpp
     };
-  }, [filteredTransactions, productMap]);
+  }, [transactions, productMap, startDate, endDate]);
 
-  const periodTransactionsRevenue = periodPhysicalRevenue + periodPpobRevenue;
-  const periodTransactionsHPP = periodPhysicalHPP + periodPpobHPP;
-  const periodTransactionsExpenses = useMemo(() => filteredExpenses.reduce((sum, exp) => sum + (Number(exp.amount) || 0), 0), [filteredExpenses]);
-  let periodOtherIncome = useMemo(() => filteredOtherIncome.reduce((sum, exp) => sum + Math.abs(Number(exp.amount) || 0), 0), [filteredOtherIncome]);
+  // Single-pass aggregation for Expenses (Period & All-Time up to endDate)
+  const {
+    filteredExpenses,
+    filteredOtherIncome,
+    periodTransactionsExpenses,
+    periodExpensesOtherIncome,
+    allTimeTransactionsExpenses,
+    allTimeTransactionsOtherIncome
+  } = useMemo(() => {
+    const dateCache = new Map<string, string>();
+    const fExp: any[] = [];
+    const fOthInc: any[] = [];
+    let pExpTotal = 0;
+    let pOthIncTotal = 0;
+    let allExpTotal = 0;
+    let allOthIncTotal = 0;
 
-  // Manual Journals
-  const manualJournals = useMemo(() => (journalEntries || []).filter(j => j.referenceType === 'MANUAL'), [journalEntries]);
-  
-  const periodManualJournals = useMemo(() => manualJournals.filter(j => {
-    const jd = getDateFromTimestamp(j.date);
-    return jd && jd >= startDate && jd <= endDate;
-  }), [manualJournals, startDate, endDate]);
+    (expenses || []).forEach(exp => {
+      if (!exp || !exp.date) return;
+      const expDate = getCachedDate(exp.date, dateCache);
+      if (expDate > endDate) return;
 
+      const amt = Number(exp.amount) || 0;
+      const isInv = isInventoryExpense(exp);
+      const isOth = isOtherIncome(exp);
+      const inPeriod = expDate >= startDate;
+
+      if (amt >= 0 && !isInv) {
+        allExpTotal += amt;
+        if (inPeriod) {
+          fExp.push(exp);
+          pExpTotal += amt;
+        }
+      }
+      if (isOth) {
+        const absAmt = Math.abs(amt);
+        allOthIncTotal += absAmt;
+        if (inPeriod) {
+          fOthInc.push(exp);
+          pOthIncTotal += absAmt;
+        }
+      }
+    });
+
+    return {
+      filteredExpenses: fExp,
+      filteredOtherIncome: fOthInc,
+      periodTransactionsExpenses: pExpTotal,
+      periodExpensesOtherIncome: pOthIncTotal,
+      allTimeTransactionsExpenses: allExpTotal,
+      allTimeTransactionsOtherIncome: allOthIncTotal
+    };
+  }, [expenses, coaMap, startDate, endDate]);
+
+  // Single-pass aggregation for Journal Entries (Manual P&L, Cash Account Balances, & Kas Kecil Inventory)
   const {
     periodManualRevenue,
     periodManualHPP,
     periodManualExpenses,
     manualExpenseItems,
     manualOtherIncomeItems,
-    periodManualOtherIncomeAmount
+    periodManualOtherIncomeAmount,
+    allTimeManualRevenue,
+    allTimeManualHPP,
+    allTimeManualExpenses,
+    balanceKasKecilRaw,
+    balanceKasUtamaUsangRaw,
+    balanceBankRaw,
+    balanceQrisRaw,
+    balanceRadarRaw,
+    balanceDanaRaw,
+    kasKecilInventoryEntries,
+    kasKecilInventoryRaw
   } = useMemo(() => {
-    let rev = 0;
-    let hpp = 0;
-    let exp = 0;
-    let othInc = 0;
+    const dateCache = new Map<string, string>();
+    let pManRev = 0;
+    let pManHpp = 0;
+    let pManExp = 0;
+    let pManOthInc = 0;
     const expItems: any[] = [];
     const othIncItems: any[] = [];
 
-    periodManualJournals.forEach(j => {
-      if (!j.account) return;
-      if (isInventoryJournal(j)) return; // Exclude inventory purchases from expenses!
+    let allManRev = 0;
+    let allManHpp = 0;
+    let allManExp = 0;
 
-      const acc = j.account.toLowerCase();
-      
-      // 1a. Pendapatan Lainnya (42xx atau 7-xx)
-      if (j.account.startsWith('42') || j.account.startsWith('7-') || j.account.startsWith('7')) {
-        const amt = j.credit - j.debit;
-        othInc += amt;
-        othIncItems.push({
-          id: j.id || Math.random().toString(),
-          date: j.date || new Date().toISOString(),
-          description: j.description || j.account,
-          category: 'JURNAL UMUM',
-          amount: amt
-        });
+    let bKasKecil = initialStoreCapital;
+    let bKasUtamaUsang = 0;
+    let bBank = 0;
+    let bQris = 0;
+    let bRadar = 0;
+    let bDana = 0;
+
+    const invEntries: any[] = [];
+    let kkInvTotal = 0;
+
+    (journalEntries || []).forEach(j => {
+      if (!j) return;
+      const isInvJ = isInventoryJournal(j);
+      const debit = Number(j.debit) || 0;
+      const credit = Number(j.credit) || 0;
+
+      if (isInvJ) {
+        invEntries.push(j);
+        kkInvTotal += debit - credit;
       }
-      // 1b. Penjualan Manual (4-xx selain 42xx)
-      else if (j.account.startsWith('4-') || j.account.startsWith('4')) {
-        rev += (j.credit - j.debit);
+
+      const jd = getCachedDate(j.date, dateCache);
+      if (!jd || jd > endDate) return;
+
+      const rawAcc = String(j.account || '').trim();
+      const acc = rawAcc.toLowerCase();
+      const match = rawAcc.match(/^(\d+[\d-]*)/);
+      const accCode = match ? match[1] : (rawAcc.includes(' - ') ? rawAcc.split(' - ')[0].trim() : rawAcc);
+
+      if (accCode === '1101' || acc.includes('kas utama') || acc.includes('kas tunai') || acc.startsWith('1-100') || accCode === '1100') {
+        bKasUtamaUsang += debit - credit;
+      } else if (accCode === '1102' || acc.includes('kas kecil')) {
+        bKasKecil += debit - credit;
+      } else if (acc.includes('1020') || acc.includes('1-1020') || acc.includes('qris')) {
+        bQris += debit - credit;
+      } else if (acc.includes('1103') || acc.includes('1104') || acc.includes('bank')) {
+        bBank += debit - credit;
+      } else if (acc.includes('1050') || acc.includes('1-1050') || acc.includes('radar pulsa')) {
+        bRadar += debit - credit;
+      } else if (acc.includes('1117') || acc.includes('1054') || acc.includes('1-1054') || acc.includes('dokuku') || acc.includes('saldo dana')) {
+        bDana += debit - credit;
       }
-      // 2. Beban Operasional Lain (5400) or Beban (6-)
-      else if (j.account.startsWith('6-') || j.account.startsWith('6') || j.account.startsWith('54') || acc.includes('beban operasional')) {
-        const amt = j.debit - j.credit;
-        exp += amt;
-        expItems.push({
-          id: j.id || Math.random().toString(),
-          date: j.date || new Date().toISOString(),
-          description: j.description || j.account,
-          category: 'JURNAL UMUM',
-          amount: amt
-        });
-      }
-      // 3. HPP
-      else if (j.account.startsWith('5-') || j.account.startsWith('5')) {
-        hpp += (j.debit - j.credit);
+
+      if (j.referenceType === 'MANUAL' && j.account && !isInvJ) {
+        const inPeriod = jd >= startDate;
+        if (j.account.startsWith('4-') || j.account.startsWith('4') || j.account.startsWith('7-') || j.account.startsWith('7')) {
+          allManRev += credit - debit;
+        } else if (j.account.startsWith('6-') || j.account.startsWith('6') || j.account.startsWith('54') || acc.includes('beban operasional')) {
+          allManExp += debit - credit;
+        } else if (j.account.startsWith('5-') || j.account.startsWith('5')) {
+          allManHpp += debit - credit;
+        }
+
+        if (inPeriod) {
+          if (j.account.startsWith('42') || j.account.startsWith('7-') || j.account.startsWith('7')) {
+            const amt = credit - debit;
+            pManOthInc += amt;
+            othIncItems.push({
+              id: j.id || Math.random().toString(),
+              date: j.date || new Date().toISOString(),
+              description: j.description || j.account,
+              category: 'JURNAL UMUM',
+              amount: amt
+            });
+          } else if (j.account.startsWith('4-') || j.account.startsWith('4')) {
+            pManRev += credit - debit;
+          } else if (j.account.startsWith('6-') || j.account.startsWith('6') || j.account.startsWith('54') || acc.includes('beban operasional')) {
+            const amt = debit - credit;
+            pManExp += amt;
+            expItems.push({
+              id: j.id || Math.random().toString(),
+              date: j.date || new Date().toISOString(),
+              description: j.description || j.account,
+              category: 'JURNAL UMUM',
+              amount: amt
+            });
+          } else if (j.account.startsWith('5-') || j.account.startsWith('5')) {
+            pManHpp += debit - credit;
+          }
+        }
       }
     });
 
+    invEntries.sort((a, b) => new Date(b.date || 0).getTime() - new Date(a.date || 0).getTime());
+
     return {
-      periodManualRevenue: rev,
-      periodManualHPP: hpp,
-      periodManualExpenses: exp,
+      periodManualRevenue: pManRev,
+      periodManualHPP: pManHpp,
+      periodManualExpenses: pManExp,
       manualExpenseItems: expItems,
       manualOtherIncomeItems: othIncItems,
-      periodManualOtherIncomeAmount: othInc
+      periodManualOtherIncomeAmount: pManOthInc,
+      allTimeManualRevenue: allManRev,
+      allTimeManualHPP: allManHpp,
+      allTimeManualExpenses: allManExp,
+      balanceKasKecilRaw: bKasKecil,
+      balanceKasUtamaUsangRaw: bKasUtamaUsang,
+      balanceBankRaw: bBank,
+      balanceQrisRaw: bQris,
+      balanceRadarRaw: bRadar,
+      balanceDanaRaw: bDana,
+      kasKecilInventoryEntries: invEntries,
+      kasKecilInventoryRaw: kkInvTotal
     };
-  }, [periodManualJournals]);
-  
-  periodOtherIncome += periodManualOtherIncomeAmount;
+  }, [journalEntries, initialStoreCapital, startDate, endDate]);
 
-  const displayExpenses = [...filteredExpenses, ...manualExpenseItems].sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
-  const displayOtherIncome = [...filteredOtherIncome, ...manualOtherIncomeItems].sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
+  const periodOtherIncome = roundRp(periodExpensesOtherIncome + periodManualOtherIncomeAmount);
+
+  const displayExpenses = useMemo(
+    () => [...filteredExpenses, ...manualExpenseItems].sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime()),
+    [filteredExpenses, manualExpenseItems]
+  );
+  const displayOtherIncome = useMemo(
+    () => [...filteredOtherIncome, ...manualOtherIncomeItems].sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime()),
+    [filteredOtherIncome, manualOtherIncomeItems]
+  );
 
   // Grouping expenses by CoA / Category
   const groupedExpenses = useMemo(() => {
@@ -449,8 +579,8 @@ export default function NeracaRugiPage() {
     displayExpenses.forEach(exp => {
       let groupName = exp.description || "Beban Operasional";
       
-      if (exp.coaId && coaList) {
-         const coa = coaList.find((c: any) => c.code === exp.coaId);
+      if (exp.coaId) {
+         const coa = coaMap.get(exp.coaId);
          if (coa) groupName = coa.name;
       } 
       else if (exp.description) {
@@ -477,9 +607,7 @@ export default function NeracaRugiPage() {
          }
       }
       
-      // Normalize capitalization
       groupName = groupName.charAt(0).toUpperCase() + groupName.slice(1);
-      
       if (!groups[groupName]) {
         groups[groupName] = { total: 0, items: [] };
       }
@@ -488,170 +616,59 @@ export default function NeracaRugiPage() {
     });
 
     return Object.entries(groups)
-      .map(([name, data]) => ({ name, total: data.total, items: data.items }))
+      .map(([name, data]) => ({ name, total: roundRp(data.total), items: data.items }))
       .sort((a, b) => b.total - a.total);
-  }, [displayExpenses, coaList]);
+  }, [displayExpenses, coaMap]);
 
-  const totalPhysicalRevenue = periodPhysicalRevenue + periodManualRevenue;
-  let totalPhysicalHPP = periodPhysicalHPP + periodManualHPP;
+  // Rounded Rupiah totals for Laba Rugi (no excessive trailing decimal digits)
+  const totalPhysicalRevenue = roundRp(periodPhysicalRevenue + periodManualRevenue);
+  const roundedPpobRevenue = roundRp(periodPpobRevenue);
+  const totalRevenue = totalPhysicalRevenue + roundedPpobRevenue;
 
-  const totalRevenue = totalPhysicalRevenue + periodPpobRevenue;
-  const totalHPP = totalPhysicalHPP + periodPpobHPP;
+  const totalPhysicalHPP = roundRp(periodPhysicalHPP + periodManualHPP);
+  const roundedPpobHPP = roundRp(periodPpobHPP);
+  const totalHPP = totalPhysicalHPP + roundedPpobHPP;
+
   const grossProfit = totalRevenue - totalHPP;
-  const totalExpenses = periodTransactionsExpenses + periodManualExpenses;
+  const grossProfitPhysical = totalPhysicalRevenue - totalPhysicalHPP;
+  const grossProfitPpob = roundedPpobRevenue - roundedPpobHPP;
+
+  const totalExpenses = roundRp(periodTransactionsExpenses + periodManualExpenses);
   const netProfit = grossProfit + periodOtherIncome - totalExpenses;
   const zakatRateDecimal = (settings.charityZakatPercentage || 2.5) / 100;
-  const zakatReserve = Math.round(Math.max(0, netProfit) * zakatRateDecimal); // Zakat Niaga berdasarkan Keuntungan Bersih, dibulatkan
+  const zakatReserve = Math.round(Math.max(0, netProfit) * zakatRateDecimal);
 
-  // Cumulative all-time balances supporting position (Balance Sheet)
-  const allTimeTransactionsRevenue = (transactions || [])
-    .filter(tx => {
-      if (!tx || !tx.timestamp) return false;
-      if (tx.isVoided) return false;
-      const txDate = getDateFromTimestamp(tx.timestamp);
-      return txDate <= endDate;
-    })
-    .reduce((sum, tx) => sum + (Number(tx.totalAmount) || 0), 0);
+  // Rounded Rupiah balances for Neraca (Aktiva vs Pasiva)
+  const balanceKasKecil = roundRp(balanceKasKecilRaw);
+  const balanceBank = roundRp(balanceBankRaw);
+  const balanceQris = roundRp(balanceQrisRaw);
+  const balanceDigital = roundRp(balanceRadarRaw + balanceDanaRaw);
+  const cashOnHand = balanceKasKecil + balanceBank + balanceQris + balanceDigital;
 
-  const allTimeTransactionsExpenses = (expenses || [])
-    .filter(exp => {
-      if (!exp || !exp.date) return false;
-      const expDate = getDateFromTimestamp(exp.date);
-      return expDate <= endDate && (Number(exp.amount) || 0) >= 0 && !isInventoryExpense(exp);
-    })
-    .reduce((sum, exp) => sum + (Number(exp.amount) || 0), 0);
+  const physicalInventory = useMemo(
+    () => (products || []).reduce((sum, p) => p.isPPOB ? sum : sum + ((Number(p.costPrice) || 0) * (Number(p.stock) || 0)), 0),
+    [products]
+  );
+  const kasKecilInventory = roundRp(kasKecilInventoryRaw);
+  const valueOfInventory = roundRp(physicalInventory) + kasKecilInventory;
 
-  const allTimeTransactionsOtherIncome = (expenses || [])
-    .filter(exp => {
-      if (!exp || !exp.date) return false;
-      const expDate = getDateFromTimestamp(exp.date);
-      return expDate <= endDate && isOtherIncome(exp);
-    })
-    .reduce((sum, exp) => sum + Math.abs(Number(exp.amount) || 0), 0);
-
-  const allTimeTransactionsHPP = (transactions || [])
-    .filter(tx => {
-      if (!tx || !tx.timestamp) return false;
-      if (tx.isVoided) return false;
-      const txDate = getDateFromTimestamp(tx.timestamp);
-      return txDate <= endDate;
-    })
-    .reduce((sum, tx) =>
-      sum + (tx.items || []).reduce((s, it) => {
-        let cp = Number(it.costPrice || 0);
-        let itemHpp = cp * (Number(it.quantity) || 0);
-        return s + itemHpp;
-      }, 0), 0
-    );
-
-  // Global Auto-Koreksi untuk All-Time HPP
-  // Karena transaksi diskon besar bisa membuat HPP > Revenue secara global
-  let finalAllTimeTransactionsHPP = allTimeTransactionsHPP;
-
-  const cumulativeManualJournals = manualJournals.filter(j => {
-    const jd = getDateFromTimestamp(j.date);
-    return jd && jd <= endDate;
-  });
-
-  let allTimeManualRevenue = 0;
-  let allTimeManualHPP = 0;
-  let allTimeManualExpenses = 0;
-  let allTimeManualCash = 0;
-
-  cumulativeManualJournals.forEach(j => {
-    if (!j.account) return;
-    if (isInventoryJournal(j)) return; // Exclude inventory purchases from expenses!
-
-    const acc = j.account.toLowerCase();
-    if (j.account.startsWith('4-') || j.account.startsWith('4') || j.account.startsWith('7-') || j.account.startsWith('7')) allTimeManualRevenue += (j.credit - j.debit);
-    else if (j.account.startsWith('6-') || j.account.startsWith('6') || j.account.startsWith('54') || acc.includes('beban operasional')) allTimeManualExpenses += (j.debit - j.credit);
-    else if (j.account.startsWith('5-') || j.account.startsWith('5')) allTimeManualHPP += (j.debit - j.credit);
-    else if (
-      j.account.startsWith('1-100') || 
-      j.account.startsWith('1-101') || 
-      acc.includes('kas kecil') || 
-      acc.includes('kas utama') ||
-      j.account.startsWith('1101') ||
-      j.account.startsWith('1102') ||
-      j.account.startsWith('1112')
-    ) {
-      allTimeManualCash += (j.debit - j.credit);
-    }
-  });
-
-  // Calculate separate cash balances directly from ALL journals
-  let balanceKasKecil = initialStoreCapital; // modal awal dianggap masuk ke kas kecil/toko
-  let balanceKasUtamaUsang = 0; // The old 1101 balance to be written off
-  let balanceBank = 0;
-  let balanceQris = 0;
-  let balanceRadar = 0;
-  let balanceDana = 0;
-
-  (journalEntries || []).forEach(j => {
-    const jd = getDateFromTimestamp(j.date);
-    if (jd && jd <= endDate) {
-      const acc = j.account ? j.account.toLowerCase() : '';
-      const rawAcc = String(j.account || '').trim();
-      const match = rawAcc.match(/^(\d+[\d-]*)/);
-      const accCode = match ? match[1] : (rawAcc.includes(' - ') ? rawAcc.split(' - ')[0].trim() : rawAcc);
-
-      if (accCode === '1101' || acc.includes('kas utama') || acc.includes('kas tunai') || acc.startsWith('1-100') || accCode === '1100') {
-        balanceKasUtamaUsang += (Number(j.debit) || 0) - (Number(j.credit) || 0);
-      } else if (accCode === '1102' || acc.includes('kas kecil')) {
-        balanceKasKecil += (Number(j.debit) || 0) - (Number(j.credit) || 0);
-      } else if (acc.includes('1020') || acc.includes('1-1020') || acc.includes('qris')) {
-        balanceQris += (Number(j.debit) || 0) - (Number(j.credit) || 0);
-      } else if (acc.includes('1103') || acc.includes('1104') || acc.includes('bank')) {
-        balanceBank += (Number(j.debit) || 0) - (Number(j.credit) || 0);
-      } else if (acc.includes('1050') || acc.includes('1-1050') || acc.includes('radar pulsa')) {
-        balanceRadar += (Number(j.debit) || 0) - (Number(j.credit) || 0);
-      } else if (acc.includes('1117') || acc.includes('1054') || acc.includes('1-1054') || acc.includes('dokuku') || acc.includes('saldo dana')) {
-        balanceDana += (Number(j.debit) || 0) - (Number(j.credit) || 0);
-      }
-    }
-  });
-
-  const allTimePhysicalRevenue = allTimeTransactionsRevenue + allTimeManualRevenue;
-  let allTimePhysicalHPP = finalAllTimeTransactionsHPP + allTimeManualHPP;
-
-  const allTimeRevenue = allTimePhysicalRevenue;
+  const allTimeRevenue = allTimeTransactionsRevenue + allTimeManualRevenue;
   const allTimeExpenses = allTimeTransactionsExpenses + allTimeManualExpenses;
-  const allTimeHPP = allTimePhysicalHPP;
+  const allTimeHPP = allTimeTransactionsHPP + allTimeManualHPP;
+  const allTimeProfit = roundRp(allTimeRevenue - allTimeHPP - allTimeExpenses + allTimeTransactionsOtherIncome - balanceKasUtamaUsangRaw);
 
-  const allTimeProfit = allTimeRevenue - allTimeHPP - allTimeExpenses + allTimeTransactionsOtherIncome - balanceKasUtamaUsang;
+  const roundedManualReceivables = roundRp(receivablesVal);
+  const roundedEmployeeReceivables = roundRp(piutangKaryawanVal);
+  const roundedActiveReceivables = roundRp(autoReceivablesVal);
+  const totalAssets = cashOnHand + valueOfInventory + roundedActiveReceivables + roundedManualReceivables + roundedEmployeeReceivables;
 
-  // Sound liquid capital: sum of the separated cash accounts
-  const cashOnHand = balanceKasKecil + balanceBank + balanceQris + balanceRadar + balanceDana;
+  const roundedAccountsPayables = roundRp(accountsPayables);
+  const balancedCapitalValue = totalAssets - allTimeProfit - roundedAccountsPayables;
+  const activeEquityValue = isAutoBalanced ? balancedCapitalValue : roundRp(equityCapitalInput);
+  const totalLiabilitiesAndEquity = roundedAccountsPayables + activeEquityValue + allTimeProfit;
 
-  // Unsold merchandise stock valuation (asset)
-  // Exclude PPOB from physical inventory calculation to prevent balance sheet inflation
-  const physicalInventory = (products || []).reduce((sum, p) => p.isPPOB ? sum : sum + ((Number(p.costPrice) || 0) * (Number(p.stock) || 0)), 0);
-
-  const kasKecilInventoryEntries = (journalEntries || []).filter(j => isInventoryJournal(j))
-    .sort((a, b) => new Date(b.date || 0).getTime() - new Date(a.date || 0).getTime());
-
-  const kasKecilInventory = kasKecilInventoryEntries.reduce((sum, j) => {
-    return sum + (Number(j.debit) || 0) - (Number(j.credit) || 0);
-  }, 0);
-
-  const valueOfInventory = physicalInventory + kasKecilInventory;
-
-  // Total Aktiva (Assets)
-  const totalAssets = cashOnHand + valueOfInventory + activeReceivablesVal + Number(receivablesVal) + piutangKaryawanVal;
-
-  // Dynamic automatic accounting balancer to lock difference at Rp 0
-  const balancedCapitalValue = totalAssets - allTimeProfit - Number(accountsPayables);
-
-  // If auto-balanced is locked, use the mathematically correct balancing equity. 
-  // Otherwise, fallback to the user's manual capital entry.
-  const activeEquityValue = isAutoBalanced ? balancedCapitalValue : Number(equityCapitalInput);
-
-  // Total Pasiva
-  const totalLiabilitiesAndEquity = Number(accountsPayables) + activeEquityValue + allTimeProfit;
-
-  // Mismatch assessment
   const netDifference = Math.abs(totalAssets - totalLiabilitiesAndEquity);
-  const isBalanced = netDifference < 100; // tiny floating threshold
+  const isBalanced = netDifference < 100;
 
   // Sync back balanced valuation if locked
   const handleTriggerAutoBalance = () => {
@@ -676,9 +693,9 @@ export default function NeracaRugiPage() {
       [],
       ["--- NERACA POSISI KEUANGAN (PSAK 101) ---"],
       ["POS AKTIVA (ASET)", "Jumlah", "POS PASIVA (LIABILITAS / MODAL)", "Jumlah"],
-      ["Kas & Setara Kas", cashOnHand, "Utang (Qardh/Kewajiban)", accountsPayables],
+      ["Kas & Setara Kas", cashOnHand, "Utang (Qardh/Kewajiban)", roundedAccountsPayables],
       ["1110 - Persediaan Unit Toko", valueOfInventory, "Dana Syirkah Temporer", activeEquityValue],
-      ["Piutang Dagang (Penjualan)", receivablesVal, "Laba Ditahan / Ekuitas", allTimeProfit],
+      ["Piutang Dagang (Penjualan)", roundedManualReceivables, "Laba Ditahan / Ekuitas", allTimeProfit],
       ["TOTAL AKTIVA", totalAssets, "TOTAL PASIVA", totalLiabilitiesAndEquity],
       [],
       ["Status Audit", isBalanced ? 'SEIMBANG/BALANCE' : 'SELISIH PENYESUAIAN'],
@@ -829,7 +846,7 @@ export default function NeracaRugiPage() {
                   ? <p>Angka saldo seimbang dengan modal manual yang Anda inputkan. Selisih adalah Rp 0.</p>
                   : (
                     <div className="space-y-1 mt-1">
-                      <p className="font-semibold text-red-100">Terdapat selisih/ketimpangan buku sebesar Rp {netDifference.toLocaleString('id-ID')}. Apa yang harus dilakukan?</p>
+                      <p className="font-semibold text-red-100">Terdapat selisih/ketimpangan buku sebesar Rp {formatRp(netDifference)}. Apa yang harus dilakukan?</p>
                       <ul className="list-disc pl-4 space-y-0.5">
                         <li>Pastikan Anda sudah menginput <strong>Modal Awal / Setoran Kas</strong> melalui menu Arus Kas/Jurnal.</li>
                         <li>Periksa apakah ada Kasbon/Piutang atau Pengeluaran Beban yang salah input/belum tercatat.</li>
@@ -881,45 +898,45 @@ export default function NeracaRugiPage() {
               <div className="space-y-1">
                 <div className="flex justify-between font-bold text-slate-800 dark:text-slate-200 bg-slate-50 dark:bg-slate-800/80 px-3.5 py-2.5 rounded-lg border">
                   <span>PENDAPATAN PENJUALAN</span>
-                  <span className="font-mono">Rp {totalRevenue.toLocaleString('id-ID')}</span>
+                  <span className="font-mono">Rp {formatRp(totalRevenue)}</span>
                 </div>
                 <div className="flex justify-between items-center pl-4 py-1">
                   <span className="text-gray-500 dark:text-slate-400 font-medium">Pendapatan Fisik</span>
-                  <span className="text-slate-600 font-medium font-mono">Rp {totalPhysicalRevenue.toLocaleString('id-ID')}</span>
+                  <span className="text-slate-600 font-medium font-mono">Rp {formatRp(totalPhysicalRevenue)}</span>
                 </div>
                 <div className="flex justify-between items-center pl-4 py-1">
                   <span className="text-gray-500 dark:text-slate-400 font-medium">Pendapatan PPOB</span>
-                  <span className="text-slate-600 font-medium font-mono">Rp {periodPpobRevenue.toLocaleString('id-ID')}</span>
+                  <span className="text-slate-600 font-medium font-mono">Rp {formatRp(roundedPpobRevenue)}</span>
                 </div>
               </div>
 
               <div className="space-y-1">
                 <div className="flex justify-between items-center px-3.5 py-1.5 border-b border-dashed border-gray-200 dark:border-slate-700 bg-red-50/30">
                   <span className="text-slate-700 font-bold">BEBAN POKOK PENJUALAN (HPP)</span>
-                  <span className="text-red-700 font-bold font-mono">- Rp {totalHPP.toLocaleString('id-ID')}</span>
+                  <span className="text-red-700 font-bold font-mono">- Rp {formatRp(totalHPP)}</span>
                 </div>
                 <div className="flex justify-between items-center pl-4 py-1">
                   <span className="text-gray-500 dark:text-slate-400 font-medium">HPP Produk Fisik</span>
-                  <span className="text-red-700/80 font-semibold font-mono">- Rp {totalPhysicalHPP.toLocaleString('id-ID')}</span>
+                  <span className="text-red-700/80 font-semibold font-mono">- Rp {formatRp(totalPhysicalHPP)}</span>
                 </div>
                 <div className="flex justify-between items-center pl-4 py-1">
                   <span className="text-gray-500 dark:text-slate-400 font-medium">HPP Layanan PPOB</span>
-                  <span className="text-red-700/80 font-semibold font-mono">- Rp {periodPpobHPP.toLocaleString('id-ID')}</span>
+                  <span className="text-red-700/80 font-semibold font-mono">- Rp {formatRp(roundedPpobHPP)}</span>
                 </div>
               </div>
 
               <div className="space-y-1 mt-2">
                 <div className="flex justify-between font-bold text-green-800 bg-green-50/40 px-3.5 py-2 rounded-lg border border-green-100/60">
                   <span>LABA KOTOR PENJUALAN (PSAK 102)</span>
-                  <span className="font-mono">Rp {grossProfit.toLocaleString('id-ID')}</span>
+                  <span className="font-mono">Rp {formatRp(grossProfit)}</span>
                 </div>
                 <div className="flex justify-between items-center pl-4 py-1">
                   <span className="text-gray-500 dark:text-slate-400 font-medium">Laba Kotor Fisik</span>
-                  <span className="text-green-700 font-medium font-mono">Rp {(periodPhysicalRevenue + periodManualRevenue - (periodPhysicalHPP + periodManualHPP)).toLocaleString('id-ID')}</span>
+                  <span className="text-green-700 font-medium font-mono">Rp {formatRp(grossProfitPhysical)}</span>
                 </div>
                 <div className="flex justify-between items-center pl-4 py-1">
                   <span className="text-gray-500 dark:text-slate-400 font-medium">Laba Kotor PPOB</span>
-                  <span className="text-green-700 font-medium font-mono">Rp {(periodPpobRevenue - periodPpobHPP).toLocaleString('id-ID')}</span>
+                  <span className="text-green-700 font-medium font-mono">Rp {formatRp(grossProfitPpob)}</span>
                 </div>
               </div>
 
@@ -939,7 +956,7 @@ export default function NeracaRugiPage() {
                           • {exp.description} {exp.category !== 'MANUAL' && exp.category !== 'JURNAL UMUM' ? `(${exp.category})` : ''}
                         </span>
                         <span className="text-blue-700 font-mono whitespace-nowrap">
-                          {exp.amount >= 0 ? '+ Rp ' : '- Rp '}{Math.abs(exp.amount).toLocaleString('id-ID')}
+                          {exp.amount >= 0 ? '+ Rp ' : '- Rp '}{formatRp(Math.abs(exp.amount))}
                         </span>
                       </div>
                     ))
@@ -947,7 +964,7 @@ export default function NeracaRugiPage() {
                 </div>
                 <div className="flex justify-between font-bold text-blue-700 pl-4 py-1.5 mt-1 border-t border-blue-100/50 text-[11px]">
                   <span>Total Pendapatan Lainnya</span>
-                  <span className="font-mono">+ Rp {periodOtherIncome.toLocaleString('id-ID')}</span>
+                  <span className="font-mono">+ Rp {formatRp(periodOtherIncome)}</span>
                 </div>
               </div>
 
@@ -975,7 +992,7 @@ export default function NeracaRugiPage() {
                           <span className="text-gray-400 mr-1">[{new Date(exp.date).toLocaleDateString('id-ID')}]</span> 
                           • {exp.description} {exp.category ? `(${exp.category})` : ''}
                         </span>
-                        <span className="text-red-700 font-mono whitespace-nowrap">- Rp {Math.abs(exp.amount).toLocaleString('id-ID')}</span>
+                        <span className="text-red-700 font-mono whitespace-nowrap">- Rp {formatRp(Math.abs(exp.amount))}</span>
                       </div>
                     ))
                   ) : (
@@ -984,7 +1001,7 @@ export default function NeracaRugiPage() {
                         <span className="pr-4 flex-1 text-[12px] font-semibold">
                           • {group.name}
                         </span>
-                        <span className="text-red-700 font-mono font-bold whitespace-nowrap">- Rp {group.total.toLocaleString('id-ID')}</span>
+                        <span className="text-red-700 font-mono font-bold whitespace-nowrap">- Rp {formatRp(group.total)}</span>
                       </div>
                     ))
                   )}
@@ -992,7 +1009,7 @@ export default function NeracaRugiPage() {
 
                 <div className="flex justify-between font-bold text-gray-500 dark:text-slate-400 pl-4 py-2 mt-2 border-t border-gray-100 dark:border-slate-800 text-[11px]">
                   <span>Total Kebutuhan Biaya Operasi</span>
-                  <span className="font-mono text-red-700">Rp {totalExpenses.toLocaleString('id-ID')}</span>
+                  <span className="font-mono text-red-700">Rp {formatRp(totalExpenses)}</span>
                 </div>
               </div>
             </div>
@@ -1002,7 +1019,7 @@ export default function NeracaRugiPage() {
             <div className="flex justify-between font-extrabold text-slate-900 dark:text-white text-sm py-3 bg-slate-50 dark:bg-slate-800 px-3.5 rounded-lg border">
               <span>{netProfit >= 0 ? 'LABA BERSIH (SEBELUM DIBAGI HASIL)' : 'RUGI BERSIH BERJALAN'}</span>
               <span className={`${netProfit >= 0 ? 'text-green-800' : 'text-red-600'} font-mono`}>
-                {netProfit < 0 ? '-' : ''}Rp {Math.abs(netProfit).toLocaleString('id-ID')}
+                {netProfit < 0 ? '-' : ''}Rp {formatRp(Math.abs(netProfit))}
               </span>
             </div>
 
@@ -1012,7 +1029,7 @@ export default function NeracaRugiPage() {
                   <Coins className="w-3.5 h-3.5 text-amber-500" />
                   <span>Informasi Cadangan {settings.charityTitle || 'Amal/Zakat'} ({settings.charityZakatPercentage || 2.5}%)</span>
                 </span>
-                <span className="font-mono font-black text-amber-700">Rp {zakatReserve.toLocaleString('id-ID')}</span>
+                <span className="font-mono font-black text-amber-700">Rp {formatRp(zakatReserve)}</span>
               </div>
               <p className="text-[10px] text-green-800 font-medium">
                 Ini adalah informasi pencadangan dana dari surplus laba. Jika Anda ingin menyalurkan dana ini, silakan input manual di menu <b>Jurnal / Pengeluaran</b> agar mengurangi saldo kas aktual.
@@ -1048,39 +1065,39 @@ export default function NeracaRugiPage() {
               <div className="space-y-2.5 text-xs">
                 <div className="flex justify-between">
                   <span className="text-gray-600 dark:text-slate-400 font-semibold ml-4">↳ 1102 - Kas (Terintegrasi)</span>
-                  <span className="font-mono font-bold text-slate-900 dark:text-white">Rp {balanceKasKecil.toLocaleString('id-ID')}</span>
+                  <span className="font-mono font-bold text-slate-900 dark:text-white">Rp {formatRp(balanceKasKecil)}</span>
                 </div>
 
                 <div className="flex justify-between">
                   <span className="text-gray-600 dark:text-slate-400 font-semibold ml-4">↳ 1103 - Bank Syariah Indonesia (BSI)</span>
-                  <span className="font-mono font-bold text-slate-900 dark:text-white">Rp {balanceBank.toLocaleString('id-ID')}</span>
+                  <span className="font-mono font-bold text-slate-900 dark:text-white">Rp {formatRp(balanceBank)}</span>
                 </div>
 
                 <div className="flex justify-between">
                   <span className="text-gray-600 dark:text-slate-400 font-semibold ml-4">↳ 1020 - QRIS Syariah Dana</span>
-                  <span className="font-mono font-bold text-slate-900 dark:text-white">Rp {balanceQris.toLocaleString('id-ID')}</span>
+                  <span className="font-mono font-bold text-slate-900 dark:text-white">Rp {formatRp(balanceQris)}</span>
                 </div>
 
                 <div className="flex justify-between">
                   <span className="text-gray-600 dark:text-slate-400 font-semibold ml-4">↳ 1117 - Saldo Dana Dokuku</span>
-                  <span className="font-mono font-bold text-slate-900 dark:text-white">Rp {(balanceRadar + balanceDana).toLocaleString('id-ID')}</span>
+                  <span className="font-mono font-bold text-slate-900 dark:text-white">Rp {formatRp(balanceDigital)}</span>
                 </div>
                 
                 <div className="flex justify-between pt-2 border-t border-gray-200 dark:border-slate-700/50">
                   <span className="text-slate-800 dark:text-slate-200 font-bold">Total Kas & Setara Kas</span>
-                  <span className="font-mono font-black text-slate-900 dark:text-white">Rp {cashOnHand.toLocaleString('id-ID')}</span>
+                  <span className="font-mono font-black text-slate-900 dark:text-white">Rp {formatRp(cashOnHand)}</span>
                 </div>
 
                 <div className="flex flex-col border-b border-gray-100 dark:border-slate-800 pb-2">
                   <div className="flex justify-between">
                     <span className="text-gray-600 dark:text-slate-400 font-semibold">1110 - Persediaan Unit Toko</span>
-                    <span className="font-mono font-bold text-slate-900 dark:text-white">Rp {valueOfInventory.toLocaleString('id-ID')}</span>
+                    <span className="font-mono font-bold text-slate-900 dark:text-white">Rp {formatRp(valueOfInventory)}</span>
                   </div>
                   {(kasKecilInventory > 0 || kasKecilInventory < 0) && (
                     <div className="flex flex-col mt-1.5 space-y-1">
                       <div className="flex justify-between text-[10px] text-gray-500">
                         <span className="ml-4 font-bold">↳ Tambahan dari Pembelian Langsung</span>
-                        <span className="font-mono font-bold">Rp {kasKecilInventory.toLocaleString('id-ID')}</span>
+                        <span className="font-mono font-bold">Rp {formatRp(kasKecilInventory)}</span>
                       </div>
                       <div className="max-h-96 overflow-y-auto space-y-1 mt-1 pr-1">
                         {kasKecilInventoryEntries.map(entry => {
@@ -1089,7 +1106,7 @@ export default function NeracaRugiPage() {
                           return (
                             <div key={entry.id} className="flex justify-between text-[9px] text-gray-400 ml-6 border-l border-gray-200 dark:border-slate-700 pl-2">
                               <span>{dateStr} • {desc}</span>
-                              <span className="font-mono">Rp {((Number(entry.debit) || 0) - (Number(entry.credit) || 0)).toLocaleString('id-ID')}</span>
+                              <span className="font-mono">Rp {formatRp((Number(entry.debit) || 0) - (Number(entry.credit) || 0))}</span>
                             </div>
                           );
                         })}
@@ -1121,7 +1138,7 @@ export default function NeracaRugiPage() {
                     <span className="absolute inset-y-0 left-0 pl-2 flex items-center text-gray-400 font-mono text-[10px]">Rp</span>
                     <input
                       type="text"
-                      value={activeReceivablesVal.toLocaleString('id-ID')}
+                      value={formatRp(roundedActiveReceivables)}
                       disabled={true}
                       className="w-28 text-right bg-slate-100 dark:bg-slate-800/80 border border-gray-200 dark:border-slate-700 rounded px-1.5 py-1 font-mono text-xs font-bold text-slate-500 cursor-not-allowed"
                     />
@@ -1137,7 +1154,7 @@ export default function NeracaRugiPage() {
                     <span className="absolute inset-y-0 left-0 pl-2 flex items-center text-gray-400 font-mono text-[10px]">Rp</span>
                     <input
                       type="text"
-                      value={piutangKaryawanVal.toLocaleString('id-ID')}
+                      value={formatRp(roundedEmployeeReceivables)}
                       disabled={true}
                       className="w-28 text-right bg-slate-100 dark:bg-slate-800/80 border border-gray-200 dark:border-slate-700 rounded px-1.5 py-1 font-mono text-xs font-bold text-slate-500 cursor-not-allowed"
                     />
@@ -1164,7 +1181,7 @@ export default function NeracaRugiPage() {
 
               <div className="flex justify-between font-bold text-green-800 bg-green-50/50 px-3 py-2 rounded-lg border border-green-100/60 mt-3">
                 <span>TOTAL AKTIVA</span>
-                <span className="font-mono text-xs font-extrabold">Rp {totalAssets.toLocaleString('id-ID')}</span>
+                <span className="font-mono text-xs font-extrabold">Rp {formatRp(totalAssets)}</span>
               </div>
             </div>
 
@@ -1200,7 +1217,7 @@ export default function NeracaRugiPage() {
                     {isReadOnlyRole || isAutoBalanced ? (
                       <input
                         type="text"
-                        value={activeEquityValue.toLocaleString('id-ID')}
+                        value={formatRp(activeEquityValue)}
                         disabled={true}
                         className="w-28 text-right border rounded px-1.5 py-1 font-mono text-xs font-bold focus:outline-none bg-green-50/55 border-green-100 text-green-900 cursor-not-allowed font-black"
                       />
@@ -1218,14 +1235,14 @@ export default function NeracaRugiPage() {
                 <div className="flex justify-between pt-1">
                   <span className="text-gray-500 dark:text-slate-400 font-medium">Laba Berjalan Ditahan (Sistem)</span>
                   <span className="font-mono font-semibold text-slate-900 dark:text-white">
-                    {allTimeProfit < 0 ? '-' : ''}Rp {Math.abs(allTimeProfit).toLocaleString('id-ID')}
+                    {allTimeProfit < 0 ? '-' : ''}Rp {formatRp(Math.abs(allTimeProfit))}
                   </span>
                 </div>
               </div>
 
               <div className="flex justify-between font-bold text-slate-800 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 px-3 py-2 rounded-lg border border-slate-250 mt-3">
                 <span>TOTAL PASIVA</span>
-                <span className="font-mono text-xs font-extrabold">Rp {totalLiabilitiesAndEquity.toLocaleString('id-ID')}</span>
+                <span className="font-mono text-xs font-extrabold">Rp {formatRp(totalLiabilitiesAndEquity)}</span>
               </div>
             </div>
 
@@ -1297,7 +1314,7 @@ export default function NeracaRugiPage() {
                           {customer.lastActivityDate ? new Date(customer.lastActivityDate).toLocaleDateString('id-ID') : '-'}
                         </td>
                         <td className="px-3 py-3 text-right font-mono font-bold text-amber-600">
-                          Rp {Math.max(0, customer.historicalDebt).toLocaleString('id-ID')}
+                          Rp {formatRp(Math.max(0, customer.historicalDebt))}
                         </td>
                         <td className="px-3 py-3 text-center">
                           {isLunas ? (
@@ -1325,7 +1342,7 @@ export default function NeracaRugiPage() {
                   <tr className="bg-slate-50 dark:bg-slate-800/80 font-bold">
                     <td colSpan={2} className="px-3 py-3 text-right text-slate-700 dark:text-slate-300">TOTAL KASBON AKTIF:</td>
                     <td className="px-3 py-3 text-right font-mono text-amber-700">
-                      Rp {totalKasbon.toLocaleString('id-ID')}
+                      Rp {formatRp(totalKasbon)}
                     </td>
                     <td colSpan={2}></td>
                   </tr>
@@ -1371,15 +1388,15 @@ export default function NeracaRugiPage() {
             <tbody>
               <tr>
                 <td className="p-2 border border-gray-300 dark:border-slate-600 font-semibold">Pendapatan Usaha (Omset)</td>
-                <td className="p-2 border border-gray-300 dark:border-slate-600 text-right">Rp {totalRevenue.toLocaleString('id-ID')}</td>
+                <td className="p-2 border border-gray-300 dark:border-slate-600 text-right">Rp {formatRp(totalRevenue)}</td>
               </tr>
               <tr>
                 <td className="p-2 border border-gray-300 dark:border-slate-600">Harga Pokok Penjualan (HPP)</td>
-                <td className="p-2 border border-gray-300 dark:border-slate-600 text-right text-red-600">(Rp {totalHPP.toLocaleString('id-ID')})</td>
+                <td className="p-2 border border-gray-300 dark:border-slate-600 text-right text-red-600">(Rp {formatRp(totalHPP)})</td>
               </tr>
               <tr className="bg-gray-50 dark:bg-slate-800 font-bold">
                 <td className="p-2 border border-gray-300 dark:border-slate-600">Laba Kotor Perdagangan</td>
-                <td className="p-2 border border-gray-300 dark:border-slate-600 text-right">Rp {grossProfit.toLocaleString('id-ID')}</td>
+                <td className="p-2 border border-gray-300 dark:border-slate-600 text-right">Rp {formatRp(grossProfit)}</td>
               </tr>
               {groupedExpenses.length > 0 ? (
                 <>
@@ -1389,27 +1406,27 @@ export default function NeracaRugiPage() {
                   {groupedExpenses.map((group, idx) => (
                     <tr key={idx}>
                       <td className="p-2 border border-gray-300 dark:border-slate-600 pl-6 text-gray-800 dark:text-gray-200 font-bold">• {group.name}</td>
-                      <td className="p-2 border border-gray-300 dark:border-slate-600 text-right text-red-600 font-bold">(Rp {group.total.toLocaleString('id-ID')})</td>
+                      <td className="p-2 border border-gray-300 dark:border-slate-600 text-right text-red-600 font-bold">(Rp {formatRp(group.total)})</td>
                     </tr>
                   ))}
                   <tr className="bg-gray-100 dark:bg-slate-800">
                     <td className="p-2 border border-gray-300 dark:border-slate-600 font-bold text-right text-xs uppercase">Grand Total Beban Operasional</td>
-                    <td className="p-2 border border-gray-300 dark:border-slate-600 text-right text-red-600 font-black">(Rp {totalExpenses.toLocaleString('id-ID')})</td>
+                    <td className="p-2 border border-gray-300 dark:border-slate-600 text-right text-red-600 font-black">(Rp {formatRp(totalExpenses)})</td>
                   </tr>
                 </>
               ) : (
                 <tr>
                   <td className="p-2 border border-gray-300 dark:border-slate-600">Beban Operasional</td>
-                  <td className="p-2 border border-gray-300 dark:border-slate-600 text-right text-red-600">(Rp {totalExpenses.toLocaleString('id-ID')})</td>
+                  <td className="p-2 border border-gray-300 dark:border-slate-600 text-right text-red-600">(Rp {formatRp(totalExpenses)})</td>
                 </tr>
               )}
               <tr className="bg-gray-50 dark:bg-slate-800 font-bold">
                 <td className="p-2 border border-gray-300 dark:border-slate-600 uppercase">Laba Bersih Operasional</td>
-                <td className="p-2 border border-gray-300 dark:border-slate-600 text-right text-green-800">Rp {netProfit.toLocaleString('id-ID')}</td>
+                <td className="p-2 border border-gray-300 dark:border-slate-600 text-right text-green-800">Rp {formatRp(netProfit)}</td>
               </tr>
               <tr>
                 <td className="p-2 border border-gray-300 dark:border-slate-600 italic">Cadangan {settings.charityTitle || 'Amal/Zakat'} ({settings.charityZakatPercentage || 2.5}% dari Laba Bersih)</td>
-                <td className="p-2 border border-gray-300 dark:border-slate-600 text-right italic text-amber-700">Rp {zakatReserve.toLocaleString('id-ID')}</td>
+                <td className="p-2 border border-gray-300 dark:border-slate-600 text-right italic text-amber-700">Rp {formatRp(zakatReserve)}</td>
               </tr>
             </tbody>
           </table>
@@ -1432,27 +1449,27 @@ export default function NeracaRugiPage() {
               <tbody>
                 <tr>
                   <td className="p-2 border border-gray-300 dark:border-slate-600">Kas & Setara Kas</td>
-                  <td className="p-2 border border-gray-300 dark:border-slate-600 text-right">Rp {cashOnHand.toLocaleString('id-ID')}</td>
+                  <td className="p-2 border border-gray-300 dark:border-slate-600 text-right">Rp {formatRp(cashOnHand)}</td>
                 </tr>
                 <tr>
                   <td className="p-2 border border-gray-300 dark:border-slate-600">1110 - Persediaan Unit Toko</td>
-                  <td className="p-2 border border-gray-300 dark:border-slate-600 text-right">Rp {valueOfInventory.toLocaleString('id-ID')}</td>
+                  <td className="p-2 border border-gray-300 dark:border-slate-600 text-right">Rp {formatRp(valueOfInventory)}</td>
                 </tr>
                 <tr>
                   <td className="p-2 border border-gray-300 dark:border-slate-600">Piutang Kasbon Pelanggan (Otomatis)</td>
-                  <td className="p-2 border border-gray-300 dark:border-slate-600 text-right">Rp {activeReceivablesVal.toLocaleString('id-ID')}</td>
+                  <td className="p-2 border border-gray-300 dark:border-slate-600 text-right">Rp {formatRp(roundedActiveReceivables)}</td>
                 </tr>
                 <tr>
                   <td className="p-2 border border-gray-300 dark:border-slate-600">Piutang Kasbon Karyawan (Otomatis)</td>
-                  <td className="p-2 border border-gray-300 dark:border-slate-600 text-right">Rp {piutangKaryawanVal.toLocaleString('id-ID')}</td>
+                  <td className="p-2 border border-gray-300 dark:border-slate-600 text-right">Rp {formatRp(roundedEmployeeReceivables)}</td>
                 </tr>
                 <tr>
                   <td className="p-2 border border-gray-300 dark:border-slate-600">Piutang Dagang Lainnya (Manual)</td>
-                  <td className="p-2 border border-gray-300 dark:border-slate-600 text-right">Rp {receivablesVal.toLocaleString('id-ID')}</td>
+                  <td className="p-2 border border-gray-300 dark:border-slate-600 text-right">Rp {formatRp(roundedManualReceivables)}</td>
                 </tr>
                 <tr className="font-bold bg-gray-50 dark:bg-slate-800">
                   <td className="p-2 border border-gray-300 dark:border-slate-600">TOTAL AKTIVA</td>
-                  <td className="p-2 border border-gray-300 dark:border-slate-600 text-right">Rp {totalAssets.toLocaleString('id-ID')}</td>
+                  <td className="p-2 border border-gray-300 dark:border-slate-600 text-right">Rp {formatRp(totalAssets)}</td>
                 </tr>
               </tbody>
             </table>
@@ -1465,19 +1482,19 @@ export default function NeracaRugiPage() {
               <tbody>
                 <tr>
                   <td className="p-2 border border-gray-300 dark:border-slate-600">Utang (Qardh)</td>
-                  <td className="p-2 border border-gray-300 dark:border-slate-600 text-right">Rp {accountsPayables.toLocaleString('id-ID')}</td>
+                  <td className="p-2 border border-gray-300 dark:border-slate-600 text-right">Rp {formatRp(roundedAccountsPayables)}</td>
                 </tr>
                 <tr>
                   <td className="p-2 border border-gray-300 dark:border-slate-600">Dana Syirkah Temporer</td>
-                  <td className="p-2 border border-gray-300 dark:border-slate-600 text-right">Rp {activeEquityValue.toLocaleString('id-ID')}</td>
+                  <td className="p-2 border border-gray-300 dark:border-slate-600 text-right">Rp {formatRp(activeEquityValue)}</td>
                 </tr>
                 <tr>
                   <td className="p-2 border border-gray-300 dark:border-slate-600">Ekuitas Laba Ditahan</td>
-                  <td className="p-2 border border-gray-300 dark:border-slate-600 text-right">Rp {allTimeProfit.toLocaleString('id-ID')}</td>
+                  <td className="p-2 border border-gray-300 dark:border-slate-600 text-right">Rp {formatRp(allTimeProfit)}</td>
                 </tr>
                 <tr className="font-bold bg-gray-50 dark:bg-slate-800">
                   <td className="p-2 border border-gray-300 dark:border-slate-600">TOTAL PASIVA</td>
-                  <td className="p-2 border border-gray-300 dark:border-slate-600 text-right">Rp {totalLiabilitiesAndEquity.toLocaleString('id-ID')}</td>
+                  <td className="p-2 border border-gray-300 dark:border-slate-600 text-right">Rp {formatRp(totalLiabilitiesAndEquity)}</td>
                 </tr>
               </tbody>
             </table>
@@ -1506,7 +1523,7 @@ export default function NeracaRugiPage() {
                     <td className="p-2 border border-gray-300 dark:border-slate-600 w-10 text-center">{idx + 1}</td>
                     <td className="p-2 border border-gray-300 dark:border-slate-600 font-medium">{customer.name}</td>
                     <td className="p-2 border border-gray-300 dark:border-slate-600">{customer.phone || '-'}</td>
-                    <td className="p-2 border border-gray-300 dark:border-slate-600 text-right">Rp {Math.max(0, customer.historicalDebt).toLocaleString('id-ID')}</td>
+                    <td className="p-2 border border-gray-300 dark:border-slate-600 text-right">Rp {formatRp(Math.max(0, customer.historicalDebt))}</td>
                     <td className="p-2 border border-gray-300 dark:border-slate-600 text-center font-bold">
                       {customer.historicalDebt <= 0 ? 'LUNAS' : 'BELUM LUNAS'}
                     </td>
@@ -1514,7 +1531,7 @@ export default function NeracaRugiPage() {
                 ))}
                 <tr className="font-bold bg-gray-50 dark:bg-slate-800">
                   <td colSpan={3} className="p-2 border border-gray-300 dark:border-slate-600 text-right">TOTAL PIUTANG KASBON (AKTIF)</td>
-                  <td className="p-2 border border-gray-300 dark:border-slate-600 text-right text-amber-700">Rp {kasbonCustomers.reduce((sum, c) => sum + Math.max(0, c.historicalDebt), 0).toLocaleString('id-ID')}</td>
+                  <td className="p-2 border border-gray-300 dark:border-slate-600 text-right text-amber-700">Rp {formatRp(kasbonCustomers.reduce((sum, c) => sum + Math.max(0, c.historicalDebt), 0))}</td>
                   <td className="border border-gray-300 dark:border-slate-600"></td>
                 </tr>
               </tbody>

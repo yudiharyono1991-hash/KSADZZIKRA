@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { NavLink, useLocation } from 'react-router-dom';
 import { useAppStore } from '../../store';
 import { 
@@ -58,36 +58,48 @@ type MenuGroup = {
 type MenuData = (MenuItem | MenuGroup)[];
 
 export default function Sidebar({ isOpen = false, isCollapsed = false, onClose, onExpand }: SidebarProps) {
-  const { currentUser, logout, users, settings, onlineOrders, products, attendances } = useAppStore();
+  const currentUser = useAppStore(state => state.currentUser);
+  const logout = useAppStore(state => state.logout);
+  const users = useAppStore(state => state.users);
+  const settings = useAppStore(state => state.settings);
+  const onlineOrders = useAppStore(state => state.onlineOrders);
+  const products = useAppStore(state => state.products);
+  const attendances = useAppStore(state => state.attendances);
+  const notifications = useAppStore(state => state.notifications);
   const location = useLocation();
   const [expandedGroups, setExpandedGroups] = useState<string[]>([]);
   const [isHovered, setIsHovered] = useState(false);
   
   const effectiveIsCollapsed = isCollapsed && !isHovered;
 
-  const pendingUsersCount = users?.filter(u => !u.isApproved).length || 0;
-  const pendingOrdersCount = onlineOrders?.filter(o => o.status === 'PENDING').length || 0;
-  const lowStockCount = products?.filter(p => !p.isPPOB && p.stock <= p.minStock).length || 0;
-  const expiredOrNearExpiredCount = products?.filter(p => {
-    if (p.isPPOB || !p.expiryDate) return false;
-    const daysToExpiry = (new Date(p.expiryDate).getTime() - new Date().getTime()) / (1000 * 3600 * 24);
-    return daysToExpiry <= 30;
-  }).length || 0;
-  const inventoryAlertCount = lowStockCount + expiredOrNearExpiredCount;
-  const pendingCorrectionsCount = (attendances as any[])?.filter(a => a.correctionStatus === 'PENDING').length || 0;
+  const pendingUsersCount = useMemo(() => users?.filter(u => !u.isApproved).length || 0, [users]);
+  const pendingOrdersCount = useMemo(() => onlineOrders?.filter(o => o.status === 'PENDING').length || 0, [onlineOrders]);
+  const inventoryAlertCount = useMemo(() => {
+    const nowMs = Date.now();
+    let low = 0;
+    let expiring = 0;
+    (products || []).forEach(p => {
+      if (p.isPPOB) return;
+      if (p.stock <= p.minStock) low++;
+      if (p.expiryDate) {
+        const daysToExpiry = (new Date(p.expiryDate).getTime() - nowMs) / 86400000;
+        if (daysToExpiry <= 30) expiring++;
+      }
+    });
+    return low + expiring;
+  }, [products]);
+  const pendingCorrectionsCount = useMemo(() => (attendances as any[])?.filter(a => a.correctionStatus === 'PENDING').length || 0, [attendances]);
 
-  const notifications = useAppStore(state => state.notifications);
-  const currentUserLocal = useAppStore(state => state.currentUser);
-  const unreadNotificationsCount = (notifications || []).filter(n => {
+  const unreadNotificationsCount = useMemo(() => (notifications || []).filter(n => {
     if (n.isRead) return false;
-    if (n.excludeUsernames && currentUserLocal?.username && n.excludeUsernames.includes(currentUserLocal.username)) return false;
+    if (n.excludeUsernames && currentUser?.username && n.excludeUsernames.includes(currentUser.username)) return false;
     if (n.targetRole) {
       const roles = Array.isArray(n.targetRole) ? n.targetRole : [n.targetRole];
-      if (!roles.includes(currentUserLocal?.role as any)) return false;
+      if (!roles.includes(currentUser?.role as any)) return false;
     }
-    if (n.branchId && currentUserLocal?.branchId && n.branchId !== currentUserLocal.branchId) return false;
+    if (n.branchId && currentUser?.branchId && n.branchId !== currentUser.branchId) return false;
     return true;
-  }).length || 0;
+  }).length || 0, [notifications, currentUser]);
 
   // Auto-expand group if current path is inside it
   useEffect(() => {
