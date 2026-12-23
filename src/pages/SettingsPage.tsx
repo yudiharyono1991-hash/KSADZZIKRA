@@ -1144,7 +1144,7 @@ export default function SettingsPage() {
               <button
                 onClick={async () => {
                   try {
-                    const testUrl = supabaseUrl || 'https://stiatomaelzrptazayml.supabase.co';
+                    const testUrl = supabaseUrl || 'https://bwcddvdjqsrhzqwzikif.supabase.co';
                     // We just do a simple fetch to the health endpoint or similar if it's a valid URL format
                     new URL(testUrl);
                     alert("✅ Ping ke Server API berhasil dikirim!\n\nJika URL valid, aplikasi akan mencoba terhubung. Pastikan menyimpan pengaturan ini agar berlaku secara permanen di perangkat kasir.");

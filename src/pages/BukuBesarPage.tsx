@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useRef } from 'react';
+import React, { useState, useMemo, useRef, useEffect } from 'react';
 import { useBranchData } from '../hooks/useBranchData';
 import { useAppStore } from '../store';
 import { BookOpen, Calendar, Printer, Download, Search, FileSpreadsheet } from 'lucide-react';
@@ -9,6 +9,8 @@ import PrintFooter from '../components/Print/PrintFooter';
 
 export default function BukuBesarPage() {
   const { journalEntries, coaList } = useBranchData();
+  const ensureFullAccountingLoaded = useAppStore(state => state.ensureFullAccountingLoaded);
+  useEffect(() => { ensureFullAccountingLoaded(); }, [ensureFullAccountingLoaded]);
   const reportRef = useRef<HTMLDivElement>(null);
   const today = new Date();
   const firstDay = new Date(today.getFullYear(), today.getMonth(), 1).toLocaleDateString('en-CA');

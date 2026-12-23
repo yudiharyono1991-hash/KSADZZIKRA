@@ -1,5 +1,6 @@
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import { useBranchData } from '../hooks/useBranchData';
+import { useAppStore } from '../store';
 import { DollarSign, ArrowDownLeft, ArrowUpRight, Wallet, Download, Printer, Calendar } from 'lucide-react';
 import * as XLSX from 'xlsx';
 import { useReactToPrint } from 'react-to-print';
@@ -8,6 +9,8 @@ import PrintFooter from '../components/Print/PrintFooter';
 
 export default function ArusKasPage() {
   const { transactions, expenses, journalEntries, currentUser, activeBranchId, addLog, addNotification, branches, settings, products } = useBranchData();
+  const ensureFullAccountingLoaded = useAppStore(state => state.ensureFullAccountingLoaded);
+  useEffect(() => { ensureFullAccountingLoaded(); }, [ensureFullAccountingLoaded]);
   const reportRef = useRef<HTMLDivElement>(null);
   const [currentPage, setCurrentPage] = useState(1);
   const today = new Date();

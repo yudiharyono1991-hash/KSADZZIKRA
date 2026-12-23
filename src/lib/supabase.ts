@@ -1,11 +1,11 @@
 import { createClient } from '@supabase/supabase-js';
 
 // Retrieve Supabase environment variables or use hardcoded fallbacks
-let SUPABASE_URL = (import.meta as any).env?.VITE_SUPABASE_URL || 'https://stiatomaelzrptazayml.supabase.co';
+let SUPABASE_URL = (import.meta as any).env?.VITE_SUPABASE_URL || 'https://bwcddvdjqsrhzqwzikif.supabase.co';
 if (SUPABASE_URL && SUPABASE_URL.includes('bwcddvdjqszrhzqwzikif')) {
   SUPABASE_URL = SUPABASE_URL.replace('bwcddvdjqszrhzqwzikif', 'bwcddvdjqsrhzqwzikif');
 }
-let SUPABASE_ANON_KEY = (import.meta as any).env?.VITE_SUPABASE_ANON_KEY || 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InN0aWF0b21hZWx6cnB0YXpheW1sIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODI4NjUyMjQsImV4cCI6MjA5ODQ0MTIyNH0.9vkvEYp1BFcIdkt1YSx87K6zlVkZUrmd1xLPpHmILn0';
+let SUPABASE_ANON_KEY = (import.meta as any).env?.VITE_SUPABASE_ANON_KEY || 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImJ3Y2RkdmRqcXNyaHpxd3ppa2lmIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTI3MzM3MDgsImV4cCI6MjEwODMwOTcwOH0.xyrj8NQq8CX0WxyCOT-11HxyLMY6OtskWk6pqmuakwU';
 
 // Try to override with User Settings if available
 try {
@@ -434,16 +434,23 @@ export const supabaseService = {
   },
 
   // Transactions API
-  async getTransactions(): Promise<any[] | null> {
+  async getTransactions(options?: { sinceIso?: string }): Promise<any[] | null> {
     if (!supabase) return null;
     try {
       const tenantId = this.getTenantId();
       let query = supabase.from('transactions').select('*').eq('tenant_id', tenantId);
+      if (options?.sinceIso) {
+        query = query.gte('timestamp', options.sinceIso);
+      }
       let data;
       try {
         data = await fetchPaginated(query.order('timestamp', { ascending: false }));
       } catch (e: any) {
-        data = await fetchPaginated(query.order('id', { ascending: false }));
+        let fallbackQuery = supabase.from('transactions').select('*').eq('tenant_id', tenantId);
+        if (options?.sinceIso) {
+          fallbackQuery = fallbackQuery.gte('timestamp', options.sinceIso);
+        }
+        data = await fetchPaginated(fallbackQuery.order('id', { ascending: false }));
       }
       return data;
     } catch (err: any) {
@@ -530,19 +537,21 @@ export const supabaseService = {
     }
   },
 
-  // Audit Logs API
-  async getAuditLogs(): Promise<any[] | null> {
+  // Audit Logs API (default dibatasi agar hemat egress)
+  async getAuditLogs(limitCount = 500): Promise<any[] | null> {
     if (!supabase) return null;
     try {
       const { data, error } = await supabase
         .from('audit_logs')
         .select('*')
-        .order('timestamp', { ascending: false });
+        .order('timestamp', { ascending: false })
+        .limit(limitCount);
       if (error) {
         const { data: fallbackData, error: fallbackError } = await supabase
           .from('audit_logs')
           .select('*')
-          .order('id', { ascending: false });
+          .order('id', { ascending: false })
+          .limit(limitCount);
         if (fallbackError) throw error;
         return fallbackData;
       }
@@ -1393,7 +1402,7 @@ export const supabaseService = {
       return false;
     }
   },
-  async getJournalEntries(): Promise<any[] | null> {
+  async getJournalEntries(options?: { sinceIso?: string; referenceType?: string }): Promise<any[] | null> {
     if (!supabase) return null;
     try {
       const pageSize = 1000;
@@ -1401,10 +1410,18 @@ export const supabaseService = {
       const fetched: any[] = [];
 
       while (true) {
-        const { data, error } = await supabase
+        let query = supabase
           .from('journal_entries')
-          .select('*')
-          .range(offset, offset + pageSize - 1);
+          .select('*');
+
+        if (options?.sinceIso) {
+          query = query.gte('date', options.sinceIso);
+        }
+        if (options?.referenceType) {
+          query = query.eq('reference_type', options.referenceType);
+        }
+
+        const { data, error } = await query.range(offset, offset + pageSize - 1);
           
         if (error) throw error;
         if (!data || data.length === 0) break;
@@ -1418,6 +1435,45 @@ export const supabaseService = {
       return fetched;
     } catch (err: any) {
       logSync(`Failed to fetch journal_entries: ${err.message}`, true);
+      return null;
+    }
+  },
+  async getAccountBalance(accountCode: string): Promise<number | null> {
+    if (!supabase) return null;
+    try {
+      const cleanCode = String(accountCode || '').trim();
+      if (!cleanCode) return null;
+
+      const pageSize = 1000;
+      let offset = 0;
+      let sum = 0;
+
+      while (true) {
+        const { data, error } = await supabase
+          .from('journal_entries')
+          .select('account,debit,credit')
+          .ilike('account', `${cleanCode}%`)
+          .range(offset, offset + pageSize - 1);
+
+        if (error) throw error;
+        if (!data || data.length === 0) break;
+
+        for (const row of data) {
+          const rawAcc = String(row.account || '').trim();
+          const match = rawAcc.match(/^(\d+[\d-]*)/);
+          const rowCode = match ? match[1] : rawAcc;
+          if (rowCode === cleanCode || rawAcc === cleanCode || rawAcc.startsWith(cleanCode + ' ')) {
+            sum += Number(row.debit || 0) - Number(row.credit || 0);
+          }
+        }
+
+        if (data.length < pageSize) break;
+        offset += pageSize;
+      }
+
+      return sum;
+    } catch (err: any) {
+      logSync(`Failed to fetch account balance (${accountCode}): ${err.message}`, true);
       return null;
     }
   },

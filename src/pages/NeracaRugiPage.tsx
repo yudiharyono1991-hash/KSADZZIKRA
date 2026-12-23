@@ -65,6 +65,8 @@ export default function NeracaRugiPage() {
   const { transactions, products, expenses, journalEntries, currentUser, activeBranchId, branches, addLog, addNotification, settings, customers } = useBranchData();
   const users = useAppStore(state => state.users);
   const coaList = useAppStore(state => state.coaList);
+  const ensureFullAccountingLoaded = useAppStore(state => state.ensureFullAccountingLoaded);
+  useEffect(() => { ensureFullAccountingLoaded(); }, [ensureFullAccountingLoaded]);
   const reportRef = useRef<HTMLDivElement>(null);
   const isOwner = currentUser?.role === 'OWNER' || currentUser?.role === 'SUPERADMIN' || currentUser?.role === 'PENGURUS';
   const isReadOnlyRole = !isOwner && currentUser?.role !== 'MANAGER';

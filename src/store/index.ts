@@ -312,12 +312,17 @@ interface AppState {
   deleteAuditLogs: (startDateStr: string, endDateStr: string) => Promise<void>;
 
   // Supabase Initial Sync
+  isFullAccountingLoaded: boolean;
+  pettyCashSnapshot: number | null;
   initializeStore: (options?: { showLoading?: boolean; catalogOnly?: boolean }) => Promise<void>;
+  ensureFullAccountingLoaded: () => Promise<void>;
   fetchProducts: () => Promise<void>;
   fetchPromos: () => Promise<void>;
   fetchBanners: () => Promise<void>;
   fetchStoreSettings: () => Promise<void>;
   fetchOnlineOrders: () => Promise<void>;
+  fetchAuditLogs: () => Promise<void>;
+  applyRealtimeEvent: (table: string, payload: any) => void;
   forceSyncAllToCloud: () => Promise<void>;
 
   // CoA Actions
@@ -847,6 +852,8 @@ export const useAppStore = create<AppState>((set, get) => ({
     return null;
   })(),
   isLoading: false,
+  isFullAccountingLoaded: false,
+  pettyCashSnapshot: null,
   expenses: getSavedExpenses(),
   closings: getSavedClosings(),
   shiftClosings: getSavedShiftClosings(),
@@ -1839,6 +1846,11 @@ export const useAppStore = create<AppState>((set, get) => ({
 
     // Save to localStorage for persistence
     localStorage.setItem('ksa_current_user', JSON.stringify(authUser));
+
+    // Jika role akuntansi/owner login setelah sesi kasir, muat data akuntansi penuh di background
+    if (['SUPERADMIN', 'OWNER', 'ADMIN', 'MANAGER', 'PENGURUS'].includes(authUser.role) && !get().isFullAccountingLoaded) {
+      get().ensureFullAccountingLoaded();
+    }
 
     return 'SUCCESS';
   },
@@ -3106,7 +3118,18 @@ export const useAppStore = create<AppState>((set, get) => ({
       id: `je_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`
     };
     const updated = [newEntry, ...get().journalEntries];
-    set({ journalEntries: updated });
+    const currentSnapshot = get().pettyCashSnapshot;
+    const is1102 = (acc?: string) => {
+      if (!acc) return false;
+      const rawAcc = String(acc).trim();
+      const match = rawAcc.match(/^(\d+[\d-]*)/);
+      const code = match ? match[1] : (rawAcc.includes(' - ') ? rawAcc.split(' - ')[0].trim() : rawAcc);
+      return code === '1102' || rawAcc.toLowerCase().includes('kas kecil');
+    };
+    const nextSnapshot = currentSnapshot !== null && is1102(newEntry.account)
+      ? currentSnapshot + (Number(newEntry.debit) || 0) - (Number(newEntry.credit) || 0)
+      : currentSnapshot;
+    set({ journalEntries: updated, pettyCashSnapshot: nextSnapshot });
     saveStorage('ksa_journal_entries', updated, get().currentUser?.tenantId);
     get().addLog('JOURNAL_ENTRY', 'FINANCE', `Mencatat Jurnal: ${newEntry.description}`);
 
@@ -3126,7 +3149,19 @@ export const useAppStore = create<AppState>((set, get) => ({
     }));
 
     const updated = [...newEntries, ...get().journalEntries];
-    set({ journalEntries: updated });
+    const currentSnapshot = get().pettyCashSnapshot;
+    let nextSnapshot = currentSnapshot;
+    if (currentSnapshot !== null) {
+      for (const e of newEntries) {
+        const rawAcc = String(e.account || '').trim();
+        const match = rawAcc.match(/^(\d+[\d-]*)/);
+        const code = match ? match[1] : (rawAcc.includes(' - ') ? rawAcc.split(' - ')[0].trim() : rawAcc);
+        if (code === '1102' || rawAcc.toLowerCase().includes('kas kecil')) {
+          nextSnapshot = (nextSnapshot ?? 0) + (Number(e.debit) || 0) - (Number(e.credit) || 0);
+        }
+      }
+    }
+    set({ journalEntries: updated, pettyCashSnapshot: nextSnapshot });
     saveStorage('ksa_journal_entries', updated, tenantId);
     get().addLog('JOURNAL_ENTRY', 'FINANCE', `Mencatat ${newEntries.length} Jurnal secara massal`);
 
@@ -3136,9 +3171,21 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   deleteJournalEntryByRef: (refId) => {
-    const { journalEntries, currentUser, addLog } = get();
+    const { journalEntries, currentUser, addLog, pettyCashSnapshot } = get();
+    const removed = journalEntries.filter(j => j.referenceId === refId);
     const updated = journalEntries.filter(j => j.referenceId !== refId);
-    set({ journalEntries: updated });
+    let nextSnapshot = pettyCashSnapshot;
+    if (pettyCashSnapshot !== null) {
+      for (const r of removed) {
+        const rawAcc = String(r.account || '').trim();
+        const match = rawAcc.match(/^(\d+[\d-]*)/);
+        const code = match ? match[1] : (rawAcc.includes(' - ') ? rawAcc.split(' - ')[0].trim() : rawAcc);
+        if (code === '1102' || rawAcc.toLowerCase().includes('kas kecil')) {
+          nextSnapshot = (nextSnapshot ?? 0) - ((Number(r.debit) || 0) - (Number(r.credit) || 0));
+        }
+      }
+    }
+    set({ journalEntries: updated, pettyCashSnapshot: nextSnapshot });
     saveStorage('ksa_journal_entries', updated, currentUser?.tenantId);
     addLog('JOURNAL_ENTRY', 'FINANCE', `Menghapus Group Jurnal: ${refId}`);
 
@@ -3283,7 +3330,10 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   getCalculatedPettyCash: () => {
-    const { journalEntries, coaList } = get();
+    const { journalEntries, coaList, isFullAccountingLoaded, pettyCashSnapshot } = get();
+    if (!isFullAccountingLoaded && pettyCashSnapshot !== null) {
+      return pettyCashSnapshot;
+    }
     // Estimasi Tunai di Laci is now Kas Kecil (1102) per user request
     const kasKecilCoa = coaList.find(c => c.code === '1102') || 
                         coaList.find(c => c.name.toLowerCase().includes('kas kecil'));
@@ -3471,6 +3521,17 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
 
     const tenantId = get().currentUser?.tenantId || supabaseService.getTenantId();
+    const resolvedRole = get().currentUser?.role || (() => {
+      try {
+        const raw = localStorage.getItem('ksa_current_user');
+        return raw ? JSON.parse(raw)?.role : undefined;
+      } catch (e) {
+        return undefined;
+      }
+    })();
+    const isAccountingUser = Boolean(resolvedRole && ['SUPERADMIN', 'OWNER', 'ADMIN', 'MANAGER', 'PENGURUS'].includes(resolvedRole));
+    const sevenDaysAgoIso = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
+    const thirtyDaysAgoIso = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
 
     try {
       const tasks: Promise<void>[] = [];
@@ -3618,7 +3679,9 @@ export const useAppStore = create<AppState>((set, get) => ({
         }));
 
         tasks.push(runSupabaseTask('getTransactions', async () => {
-          return await supabaseService.getTransactions();
+          return isAccountingUser
+            ? await supabaseService.getTransactions()
+            : await supabaseService.getTransactions({ sinceIso: sevenDaysAgoIso });
         }, (remoteTxs) => {
           if (remoteTxs && remoteTxs.length > 0) {
             const transactionsMap = remoteTxs.map(t => {
@@ -3665,36 +3728,28 @@ export const useAppStore = create<AppState>((set, get) => ({
             // Transaksi baru yang belum ter-sync ke Supabase (delay jaringan) tetap dipertahankan.
             // Versi Supabase diprioritaskan untuk ID yang sama.
             const remoteIds = new Set(transactionsMap.map((t) => t.id));
-            const localOnlyTxs = (get().transactions || []).filter((lt) => !remoteIds.has(lt.id));
-            const merged = [...transactionsMap, ...localOnlyTxs];
-            merged.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
-            set({ transactions: merged }); saveStorage('ksa_transactions', merged, tenantId);
-            // Upload balik transaksi lokal yang belum ada di Supabase
-            if (localOnlyTxs.length > 0) {
-              localOnlyTxs.forEach((lt) => {
-                try { supabaseService.saveTransaction(lt); } catch (e) {}
-              });
+            if (isAccountingUser) {
+              const localOnlyTxs = (get().transactions || []).filter((lt) => !remoteIds.has(lt.id));
+              const merged = [...transactionsMap, ...localOnlyTxs];
+              merged.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+              set({ transactions: merged }); saveStorage('ksa_transactions', merged, tenantId);
+              // Upload balik transaksi lokal yang belum ada di Supabase
+              if (localOnlyTxs.length > 0) {
+                localOnlyTxs.forEach((lt) => {
+                  try { supabaseService.saveTransaction(lt); } catch (e) {}
+                });
+              }
+            } else {
+              // Mode hemat egress untuk kasir: simpan hanya 7 hari terakhir dari cloud (jangan push ulang cache lama)
+              transactionsMap.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+              set({ transactions: transactionsMap });
+              saveStorage('ksa_transactions', transactionsMap, tenantId);
             }
           }
         }));
 
-        tasks.push(runSupabaseTask('getAuditLogs', async () => {
-          return await supabaseService.getAuditLogs();
-        }, (remoteLogs) => {
-          if (remoteLogs && remoteLogs.length > 0) {
-            const logsMap = remoteLogs.map(l => ({
-              id: l.id,
-              tenantId: l.tenant_id || get().currentUser?.tenantId || 'tenant_default',
-              timestamp: l.timestamp || l.created_at || new Date().toISOString(),
-              user: l.username,
-              action: l.action,
-              category: l.category || 'SYSTEM',
-              details: l.details,
-              ipAddress: l.ip_address
-            }));
-            set({ auditLogs: logsMap });
-          }
-        }));
+        // Audit logs tidak lagi ditarik saat startup untuk menghemat egress.
+        // Audit logs dimuat on-demand saat halaman Audit Log dibuka (fetchAuditLogs).
 
         tasks.push(runSupabaseTask('getZakatRecords', async () => {
           return await supabaseService.getZakatRecords();
@@ -3803,11 +3858,43 @@ export const useAppStore = create<AppState>((set, get) => ({
           }
         }));
 
-        tasks.push(runSupabaseTask('getJournalEntries', async () => {
-          return await supabaseService.getJournalEntries();
-        }, (remoteJournals) => {
-          if (remoteJournals && remoteJournals.length > 0) {
-            const mapped = remoteJournals.map(j => ({
+        if (isAccountingUser) {
+          tasks.push(runSupabaseTask('getJournalEntries', async () => {
+            return await supabaseService.getJournalEntries();
+          }, (remoteJournals) => {
+            if (remoteJournals && remoteJournals.length > 0) {
+              const mapped = remoteJournals.map(j => ({
+                id: j.id,
+                tenantId: j.tenant_id,
+                date: j.date,
+                account: j.account,
+                description: j.description,
+                debit: Number(j.debit),
+                credit: Number(j.credit),
+                referenceId: j.reference_id,
+                referenceType: j.reference_type,
+                createdBy: j.created_by,
+                branchId: j.branch_id
+              }));
+              const remoteIds = new Set(mapped.map((j) => j.id));
+              const localOnly = (get().journalEntries || []).filter((lj) => !remoteIds.has(lj.id));
+              const merged = [...mapped, ...localOnly];
+              set({ journalEntries: merged, isFullAccountingLoaded: true, pettyCashSnapshot: null });
+              if (localOnly.length > 0) {
+                localOnly.forEach((lj) => {
+                  try { (supabaseService as any).saveJournalEntry(lj); } catch (e) {}
+                });
+              }
+            } else {
+              set({ isFullAccountingLoaded: true, pettyCashSnapshot: null });
+            }
+          }));
+        } else {
+          // Mode hemat egress untuk kasir: hanya ambil jurnal MANUAL 30 hari terakhir + saldo Kas Kecil (1102)
+          tasks.push(runSupabaseTask('getManualJournalEntriesLight', async () => {
+            return await supabaseService.getJournalEntries({ sinceIso: thirtyDaysAgoIso, referenceType: 'MANUAL' });
+          }, (remoteJournals) => {
+            const mapped = (remoteJournals || []).map(j => ({
               id: j.id,
               tenantId: j.tenant_id,
               date: j.date,
@@ -3820,17 +3907,17 @@ export const useAppStore = create<AppState>((set, get) => ({
               createdBy: j.created_by,
               branchId: j.branch_id
             }));
-            const remoteIds = new Set(mapped.map((j) => j.id));
-            const localOnly = (get().journalEntries || []).filter((lj) => !remoteIds.has(lj.id));
-            const merged = [...mapped, ...localOnly];
-            set({ journalEntries: merged });
-            if (localOnly.length > 0) {
-              localOnly.forEach((lj) => {
-                try { (supabaseService as any).saveJournalEntry(lj); } catch (e) {}
-              });
+            set({ journalEntries: mapped, isFullAccountingLoaded: false });
+          }));
+
+          tasks.push(runSupabaseTask('getPettyCashBalance', async () => {
+            return await supabaseService.getAccountBalance('1102');
+          }, (balance) => {
+            if (typeof balance === 'number' && !Number.isNaN(balance)) {
+              set({ pettyCashSnapshot: balance });
             }
-          }
-        }));
+          }));
+        }
 
         tasks.push(runSupabaseTask('getSuppliers', async () => {
           return await (supabaseService as any).getSuppliers();
@@ -3916,6 +4003,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
       // Execute tasks in background without blocking the UI
       Promise.allSettled(tasks).then(() => {
+        if (!isAccountingUser) return;
         // MIGRATION & AUTO-CORRECT KAS (1101 to 1102) & FIX BALANCE
         let allJournals = get().journalEntries || [];
         
@@ -3982,6 +4070,86 @@ export const useAppStore = create<AppState>((set, get) => ({
       if (shouldShowLoading) {
         set({ isLoading: false });
       }
+    }
+  },
+
+  ensureFullAccountingLoaded: async () => {
+    if (!isSupabaseConfigured || get().isFullAccountingLoaded) return;
+    const tenantId = get().currentUser?.tenantId || supabaseService.getTenantId();
+    try {
+      const [remoteTxs, remoteJournals] = await Promise.all([
+        supabaseService.getTransactions(),
+        supabaseService.getJournalEntries()
+      ]);
+
+      if (remoteTxs && remoteTxs.length > 0) {
+        const transactionsMap = remoteTxs.map(t => {
+          const ts = t.timestamp || t.created_at || new Date().toISOString();
+          let invNo = t.invoice_no;
+          if (invNo && invNo.startsWith('INV-20260607-')) {
+            const txDate = new Date(ts);
+            const yyyy = txDate.getFullYear();
+            const mm = String(txDate.getMonth() + 1).padStart(2, '0');
+            const dd = String(txDate.getDate()).padStart(2, '0');
+            const correctDateStr = `${yyyy}${mm}${dd}`;
+            if (correctDateStr !== '20260607') {
+              const suffix = invNo.split('-')[2];
+              invNo = `INV-${correctDateStr}-${suffix}`;
+            }
+          }
+          return {
+            id: t.id,
+            tenantId: t.tenant_id || tenantId,
+            invoiceNo: invNo,
+            timestamp: ts,
+            cashierName: t.cashier_name,
+            items: t.items,
+            totalAmount: Number(t.total_amount),
+            shippingFee: Number(t.shipping_fee || 0),
+            paymentMethod: t.payment_method === 'TEMPO' ? 'KASBON' : t.payment_method === 'QRIS' ? 'QRIS_SHARIAH' : t.payment_method === 'TRANSFER' ? 'TRANSFER_BSI' : t.payment_method,
+            amountPaid: Number(t.amount_paid),
+            changeAmount: Number(t.change_amount),
+            zakatContribution: Number(t.zakat_contribution),
+            marginContribution: Number(t.margin_contribution),
+            infaqContribution: Number(t.infaq_contribution || 0),
+            customerId: t.customer_id,
+            customerName: t.customer_id ? (get().customers.find(c => c.id === t.customer_id)?.name) : undefined,
+            branchId: t.branch_id,
+            pointsEarned: Number(t.points_earned || 0),
+            pointsRedeemed: Number(t.points_redeemed || 0),
+            pointsDiscount: Number(t.points_discount || 0),
+            isVoided: t.is_voided,
+            voidStatus: t.void_status,
+            voidReason: t.void_reason,
+            taxAmount: Number(t.tax_amount || 0)
+          };
+        });
+        transactionsMap.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+        set({ transactions: transactionsMap });
+        saveStorage('ksa_transactions', transactionsMap, tenantId);
+      }
+
+      if (remoteJournals && remoteJournals.length > 0) {
+        const mapped = remoteJournals.map(j => ({
+          id: j.id,
+          tenantId: j.tenant_id,
+          date: j.date,
+          account: j.account,
+          description: j.description,
+          debit: Number(j.debit),
+          credit: Number(j.credit),
+          referenceId: j.reference_id,
+          referenceType: j.reference_type,
+          createdBy: j.created_by,
+          branchId: j.branch_id
+        }));
+        set({ journalEntries: mapped, isFullAccountingLoaded: true, pettyCashSnapshot: null });
+        saveStorage('ksa_journal_entries', mapped, tenantId);
+      } else {
+        set({ isFullAccountingLoaded: true, pettyCashSnapshot: null });
+      }
+    } catch (err) {
+      console.warn('ensureFullAccountingLoaded failed:', err);
     }
   },
 
@@ -4186,6 +4354,444 @@ export const useAppStore = create<AppState>((set, get) => ({
       }
     } catch (e) {
       console.warn('Failed to fetch online orders from Supabase:', e);
+    }
+  },
+
+  fetchAuditLogs: async () => {
+    if (!isSupabaseConfigured) return;
+    try {
+      const remoteLogs = await supabaseService.getAuditLogs(500);
+      if (remoteLogs && remoteLogs.length > 0) {
+        const logsMap = remoteLogs.map(l => ({
+          id: l.id,
+          tenantId: l.tenant_id || get().currentUser?.tenantId || 'tenant_default',
+          timestamp: l.timestamp || l.created_at || new Date().toISOString(),
+          user: l.username,
+          action: l.action,
+          category: l.category || 'SYSTEM',
+          details: l.details,
+          ipAddress: l.ip_address
+        }));
+        set({ auditLogs: logsMap });
+        saveStorage('ksa_audit_logs', logsMap, get().currentUser?.tenantId);
+      }
+    } catch (e) {
+      console.warn('Failed to fetch audit logs:', e);
+    }
+  },
+
+  applyRealtimeEvent: (table: string, payload: any) => {
+    if (!payload) return;
+    const eventType: string = payload.eventType;
+    const row = payload.new;
+    const oldRow = payload.old;
+    const tenantId = get().currentUser?.tenantId || 'tenant_default';
+
+    // Abaikan baris milik tenant lain
+    const rowTenant = row?.tenant_id ?? oldRow?.tenant_id;
+    if (rowTenant && tenantId !== 'tenant_default' && rowTenant !== tenantId) return;
+
+    const upsertById = <T extends { id: string }>(list: T[], item: T, sortFn?: (a: T, b: T) => number): T[] => {
+      const idx = list.findIndex(x => x.id === item.id);
+      const next = idx >= 0 ? list.map((x, i) => (i === idx ? { ...x, ...item } : x)) : [item, ...list];
+      if (sortFn) next.sort(sortFn);
+      return next;
+    };
+
+    const removeById = <T extends { id: string }>(list: T[], id: string): T[] => list.filter(x => x.id !== id);
+
+    if (eventType === 'DELETE') {
+      const delId = oldRow?.id;
+      if (!delId) return;
+      switch (table) {
+        case 'products': {
+          const next = removeById(get().products, delId);
+          set({ products: next });
+          saveStorage('ksa_products', next, tenantId);
+          return;
+        }
+        case 'transactions': {
+          const next = removeById(get().transactions, delId);
+          set({ transactions: next });
+          saveStorage('ksa_transactions', next, tenantId);
+          return;
+        }
+        case 'journal_entries': {
+          const prev = (get().journalEntries || []).find(j => j.id === delId);
+          const next = removeById(get().journalEntries, delId);
+          let nextSnapshot = get().pettyCashSnapshot;
+          if (nextSnapshot !== null && prev) {
+            const rawAcc = String(prev.account || '').trim();
+            const match = rawAcc.match(/^(\d+[\d-]*)/);
+            const code = match ? match[1] : (rawAcc.includes(' - ') ? rawAcc.split(' - ')[0].trim() : rawAcc);
+            if (code === '1102' || rawAcc.toLowerCase().includes('kas kecil')) {
+              nextSnapshot -= (Number(prev.debit) || 0) - (Number(prev.credit) || 0);
+            }
+          }
+          set({ journalEntries: next, pettyCashSnapshot: nextSnapshot });
+          saveStorage('ksa_journal_entries', next, tenantId);
+          return;
+        }
+        case 'expenses': {
+          const next = removeById(get().expenses, delId);
+          set({ expenses: next });
+          saveStorage('ksa_expenses', next, tenantId);
+          return;
+        }
+        case 'customers': {
+          const next = removeById(get().customers, delId);
+          set({ customers: next });
+          saveStorage('ksa_customers', next, tenantId);
+          return;
+        }
+        case 'closings': {
+          const next = removeById(get().shiftClosings || [], delId);
+          set({ shiftClosings: next });
+          saveStorage('ksa_shift_closings', next, tenantId);
+          return;
+        }
+        case 'online_orders': {
+          const next = removeById(get().onlineOrders, delId);
+          set({ onlineOrders: next });
+          saveStorage('ksa_online_orders', next, tenantId);
+          return;
+        }
+        case 'suppliers': {
+          const next = removeById(get().suppliers, delId);
+          set({ suppliers: next });
+          saveStorage('ksa_suppliers', next, tenantId);
+          return;
+        }
+        case 'purchase_orders': {
+          const next = removeById(get().purchaseOrders, delId);
+          set({ purchaseOrders: next });
+          saveStorage('ksa_purchase_orders', next, tenantId);
+          return;
+        }
+        case 'ksa_users': {
+          const next = removeById(get().users, delId);
+          set({ users: next });
+          saveStorage('ksa_users', next);
+          return;
+        }
+        case 'ksa_branches': {
+          const next = removeById(get().branches, delId);
+          set({ branches: next });
+          saveStorage('ksa_branches', next, tenantId);
+          return;
+        }
+        default:
+          return;
+      }
+    }
+
+    if (!row || !row.id) return;
+
+    switch (table) {
+      case 'products': {
+        const mapped: Product = {
+          id: row.id,
+          tenantId: row.tenant_id || tenantId,
+          sku: row.sku,
+          name: row.name,
+          category: row.category,
+          price: Number(row.price || 0),
+          costPrice: Number(row.cost_price || 0),
+          stock: Number(row.stock || 0),
+          minStock: Number(row.min_stock || 0),
+          unit: row.unit || 'pcs',
+          isHalal: row.is_halal ?? true,
+          isPPOB: Boolean(row.is_ppob),
+          image: row.image || '',
+          barcode: row.barcode || '',
+          branchId: row.branch_id || undefined,
+          salesCoaCode: row.sales_coa_code || undefined,
+          cogsCoaCode: row.cogs_coa_code || undefined,
+          wholesalePrice: row.wholesale_price ? Number(row.wholesale_price) : undefined,
+          wholesaleMinQty: row.wholesale_min_qty ? Number(row.wholesale_min_qty) : undefined,
+          hasBoxUnit: Boolean(row.has_box_unit),
+          boxBarcode: row.box_barcode || undefined,
+          pcsPerBox: row.pcs_per_box ? Number(row.pcs_per_box) : undefined,
+          boxPrice: row.box_price ? Number(row.box_price) : undefined,
+          boxCostPrice: row.box_cost_price ? Number(row.box_cost_price) : undefined,
+          isPromoActive: Boolean(row.is_promo_active),
+          promoPrice: Number(row.promo_price || 0),
+          expiryDate: row.expiry_date || row.expired_date || undefined
+        };
+        const next = upsertById(get().products || [], mapped);
+        set({ products: next });
+        saveStorage('ksa_products', next, tenantId);
+        return;
+      }
+      case 'transactions': {
+        const ts = row.timestamp || row.created_at || new Date().toISOString();
+        const pm = row.payment_method === 'TEMPO' ? 'KASBON' : row.payment_method === 'QRIS' ? 'QRIS_SHARIAH' : row.payment_method === 'TRANSFER' ? 'TRANSFER_BSI' : row.payment_method;
+        const mapped: Transaction = {
+          id: row.id,
+          tenantId: row.tenant_id || tenantId,
+          invoiceNo: row.invoice_no,
+          timestamp: ts,
+          cashierName: row.cashier_name,
+          items: row.items || [],
+          totalAmount: Number(row.total_amount || 0),
+          shippingFee: Number(row.shipping_fee || 0),
+          paymentMethod: pm,
+          amountPaid: Number(row.amount_paid || 0),
+          changeAmount: Number(row.change_amount || 0),
+          zakatContribution: Number(row.zakat_contribution || 0),
+          marginContribution: Number(row.margin_contribution || 0),
+          infaqContribution: Number(row.infaq_contribution || 0),
+          customerId: row.customer_id || undefined,
+          customerName: row.customer_name || (row.customer_id ? get().customers.find(c => c.id === row.customer_id)?.name : undefined),
+          branchId: row.branch_id || undefined,
+          pointsEarned: Number(row.points_earned || 0),
+          pointsRedeemed: Number(row.points_redeemed || 0),
+          pointsDiscount: Number(row.points_discount || 0),
+          isVoided: Boolean(row.is_voided),
+          voidStatus: row.void_status || undefined,
+          voidReason: row.void_reason || undefined,
+          taxAmount: Number(row.tax_amount || 0),
+          splitPayments: row.split_payments || undefined
+        };
+        const next = upsertById(get().transactions || [], mapped, (a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+        set({ transactions: next });
+        saveStorage('ksa_transactions', next, tenantId);
+        return;
+      }
+      case 'journal_entries': {
+        const mapped: JournalEntry = {
+          id: row.id,
+          tenantId: row.tenant_id || tenantId,
+          date: row.date,
+          account: row.account,
+          description: row.description,
+          debit: Number(row.debit || 0),
+          credit: Number(row.credit || 0),
+          referenceId: row.reference_id,
+          referenceType: row.reference_type,
+          createdBy: row.created_by,
+          branchId: row.branch_id || undefined
+        };
+        const prev = (get().journalEntries || []).find(j => j.id === mapped.id);
+        let nextSnapshot = get().pettyCashSnapshot;
+        if (nextSnapshot !== null) {
+          const is1102Acc = (acc?: string) => {
+            if (!acc) return false;
+            const rawAcc = String(acc).trim();
+            const match = rawAcc.match(/^(\d+[\d-]*)/);
+            const code = match ? match[1] : (rawAcc.includes(' - ') ? rawAcc.split(' - ')[0].trim() : rawAcc);
+            return code === '1102' || rawAcc.toLowerCase().includes('kas kecil');
+          };
+          if (prev && is1102Acc(prev.account)) {
+            nextSnapshot -= (Number(prev.debit) || 0) - (Number(prev.credit) || 0);
+          }
+          if (is1102Acc(mapped.account)) {
+            nextSnapshot += (Number(mapped.debit) || 0) - (Number(mapped.credit) || 0);
+          }
+        }
+        const next = upsertById(get().journalEntries || [], mapped);
+        set({ journalEntries: next, pettyCashSnapshot: nextSnapshot });
+        saveStorage('ksa_journal_entries', next, tenantId);
+        return;
+      }
+      case 'expenses': {
+        const mapped: Expense = {
+          id: row.id,
+          tenantId: row.tenant_id || tenantId,
+          date: row.date,
+          category: row.category,
+          amount: Number(row.amount || 0),
+          description: row.description,
+          createdBy: row.created_by,
+          branchId: row.branch_id || undefined,
+          coaId: row.coa_id || undefined,
+          kasAccountId: row.kas_account_id || undefined
+        };
+        const next = upsertById(get().expenses || [], mapped);
+        set({ expenses: next });
+        saveStorage('ksa_expenses', next, tenantId);
+        return;
+      }
+      case 'customers': {
+        const mapped: Customer = {
+          id: row.id,
+          tenantId: row.tenant_id || tenantId,
+          name: row.name,
+          phone: row.phone || '',
+          points: Number(row.points || 0),
+          debtAmount: Number(row.debt_amount || 0),
+          branchId: row.branch_id || undefined,
+          isKoperasiMember: Boolean(row.is_koperasi_member),
+          createdAt: row.created_at || new Date().toISOString()
+        };
+        const next = upsertById(get().customers || [], mapped);
+        set({ customers: next });
+        saveStorage('ksa_customers', next, tenantId);
+        return;
+      }
+      case 'closings': {
+        const mapped: ShiftClosingRecord = {
+          id: row.id,
+          tenantId: row.tenant_id || tenantId,
+          date: row.date,
+          shiftName: row.shift_name,
+          cashierName: row.cashier_name,
+          totalExpected: Number(row.total_expected || 0),
+          totalActual: Number(row.total_actual || 0),
+          difference: Number(row.difference || 0),
+          transactionsCount: Number(row.transactions_count || 0),
+          expensesTotal: Number(row.expenses_total || 0),
+          notes: row.notes || '',
+          branchId: row.branch_id || undefined,
+          createdAt: row.created_at || row.date || new Date().toISOString()
+        };
+        const next = upsertById(get().shiftClosings || [], mapped, (a, b) => new Date(b.createdAt || b.date).getTime() - new Date(a.createdAt || a.date).getTime());
+        set({ shiftClosings: next });
+        saveStorage('ksa_shift_closings', next, tenantId);
+        return;
+      }
+      case 'online_orders': {
+        const mapped: OnlineOrder = {
+          id: row.id,
+          orderNo: row.order_no,
+          tenantId: row.tenant_id || tenantId,
+          customerId: row.customer_id,
+          customerName: row.customer_name,
+          customerPhone: row.customer_phone,
+          customerAddress: row.customer_address,
+          distanceKm: row.distance_km ? Number(row.distance_km) : undefined,
+          totalAmount: Number(row.total_amount || 0),
+          status: row.status,
+          paymentCode: row.payment_code,
+          notes: row.notes,
+          items: row.items || [],
+          createdAt: row.created_at || new Date().toISOString(),
+          updatedAt: row.updated_at || new Date().toISOString()
+        };
+        const next = upsertById(get().onlineOrders || [], mapped);
+        set({ onlineOrders: next });
+        saveStorage('ksa_online_orders', next, tenantId);
+        return;
+      }
+      case 'ksa_users': {
+        const mapped: UserAccount = {
+          id: row.id,
+          tenantId: row.tenant_id || tenantId,
+          name: row.name,
+          username: row.username,
+          password: row.password,
+          role: row.role,
+          createdAt: row.created_at || new Date().toISOString(),
+          isActive: Boolean(row.is_active),
+          isApproved: Boolean(row.is_approved),
+          phone: row.phone || undefined,
+          branchId: row.branch_id || undefined,
+          debtAmount: Number(row.debt_amount || 0),
+          employeeId: row.employee_id || undefined
+        };
+        const next = upsertById(get().users || [], mapped);
+        set({ users: next });
+        saveStorage('ksa_users', next);
+        return;
+      }
+      case 'ksa_branches': {
+        const mapped: Branch = {
+          id: row.id,
+          tenantId: row.tenant_id || tenantId,
+          name: row.name,
+          address: row.address || '',
+          phone: row.phone || '',
+          whatsapp: row.whatsapp || '',
+          isActive: Boolean(row.is_active),
+          qrisImageUrl: row.qris_image_url || '',
+          createdAt: row.created_at || new Date().toISOString()
+        };
+        const next = upsertById(get().branches || [], mapped);
+        set({ branches: next });
+        saveStorage('ksa_branches', next, tenantId);
+        return;
+      }
+      case 'suppliers': {
+        const mapped: Supplier = {
+          id: row.id,
+          tenantId: row.tenant_id || tenantId,
+          name: row.name,
+          contactPerson: row.contact_person || '',
+          phone: row.phone || '',
+          address: row.address || '',
+          debtAmount: Number(row.debt_amount || 0),
+          branchId: row.branch_id || undefined,
+          createdAt: row.created_at || new Date().toISOString()
+        };
+        const next = upsertById(get().suppliers || [], mapped);
+        set({ suppliers: next });
+        saveStorage('ksa_suppliers', next, tenantId);
+        return;
+      }
+      case 'purchase_orders': {
+        const mapped: PurchaseOrder = {
+          id: row.id,
+          tenantId: row.tenant_id || tenantId,
+          poNumber: row.po_number,
+          date: row.date,
+          supplier: row.supplier,
+          items: row.items || [],
+          totalAmount: Number(row.total_amount || 0),
+          status: row.status,
+          createdBy: row.created_by,
+          notes: row.notes || undefined,
+          branchId: row.branch_id || undefined,
+          invoiceSupplier: row.invoice_supplier || undefined
+        };
+        const next = upsertById(get().purchaseOrders || [], mapped);
+        set({ purchaseOrders: next });
+        saveStorage('ksa_purchase_orders', next, tenantId);
+        return;
+      }
+      case 'zakat_records': {
+        const mapped: ZakatCalculation = {
+          id: row.id,
+          tenantId: row.tenant_id || tenantId,
+          timestamp: row.timestamp || row.created_at || new Date().toISOString(),
+          goldPricePerGram: Number(row.gold_price || 0),
+          nisabValue: Number(row.nisab_value || 0),
+          liquidAssets: Number(row.liquid_assets || 0),
+          inventoryValue: Number(row.inventory_value || 0),
+          receivables: Number(row.receivables || 0),
+          liabilities: Number(row.liabilities || 0),
+          netWealth: Number(row.net_wealth || 0),
+          isZakatRequired: Boolean(row.is_eligible),
+          zakatDue: Number(row.zakat_due || 0),
+          notes: row.notes || ''
+        };
+        const next = upsertById(get().zakatRecords || [], mapped);
+        set({ zakatRecords: next });
+        return;
+      }
+      case 'zakat_distributions': {
+        const mapped: ZakatDistribution = {
+          id: row.id,
+          tenantId: row.tenant_id || tenantId,
+          timestamp: row.timestamp || row.created_at || new Date().toISOString(),
+          amount: Number(row.amount || 0),
+          recipient: row.recipient,
+          esgCategory: row.esg_category,
+          description: row.description
+        };
+        const next = upsertById(get().zakatDistributions || [], mapped);
+        set({ zakatDistributions: next });
+        return;
+      }
+      case 'product_categories': {
+        if (row.name && !get().categories.includes(row.name)) {
+          const next = [...get().categories, row.name];
+          set({ categories: next });
+          saveStorage('ksa_product_categories', next, tenantId);
+        }
+        return;
+      }
+      default:
+        return;
     }
   },
 

@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useRef } from 'react';
+import React, { useState, useMemo, useRef, useEffect } from 'react';
 import { useBranchData } from '../hooks/useBranchData';
 import { useAppStore } from '../store';
 import { BookOpen, Plus, Search, Scale, Edit, Trash2, Save, X, Calendar, ArrowRight, PenLine, ChevronDown, Download, Printer } from 'lucide-react';
@@ -10,6 +10,8 @@ import PrintFooter from '../components/Print/PrintFooter';
 
 export default function JurnalUmumPage() {
   const { journalEntries, addJournalEntry, deleteJournalEntryByRef, currentUser, coaList } = useBranchData();
+  const ensureFullAccountingLoaded = useAppStore(state => state.ensureFullAccountingLoaded);
+  useEffect(() => { ensureFullAccountingLoaded(); }, [ensureFullAccountingLoaded]);
   const reportRef = useRef<HTMLDivElement>(null);
   const [isAdding, setIsAdding] = useState(false);
   const today = new Date();

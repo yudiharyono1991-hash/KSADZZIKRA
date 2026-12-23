@@ -15,7 +15,11 @@ import {
 } from 'lucide-react';
 
 export default function AuditLogPage() {
-  const { auditLogs, currentUser, activeBranchId, users, deleteAuditLogs } = useBranchData();
+  const { auditLogs, currentUser, activeBranchId, users, deleteAuditLogs, fetchAuditLogs } = useBranchData();
+
+  React.useEffect(() => {
+    fetchAuditLogs?.();
+  }, [fetchAuditLogs]);
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedCategory, setSelectedCategory] = useState<'ALL' | 'POS' | 'INVENTORY' | 'FINANCE' | 'SYSTEM' | 'ZAKAT'>('ALL');
   

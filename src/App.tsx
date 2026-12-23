@@ -87,9 +87,8 @@ const ProtectedRoute = ({ children }: { children: React.ReactNode }) => {
 
 export default function App() {
   const initializeStore = useAppStore(state => state.initializeStore);
-  const fetchProducts = useAppStore(state => state.fetchProducts);
   const fetchStoreSettings = useAppStore(state => state.fetchStoreSettings);
-  const fetchOnlineOrders = useAppStore(state => state.fetchOnlineOrders);
+  const applyRealtimeEvent = useAppStore(state => state.applyRealtimeEvent);
   const isLoading = useAppStore(state => state.isLoading);
   const isDarkMode = useAppStore(state => state.isDarkMode);
 
@@ -137,53 +136,33 @@ export default function App() {
 
     initApp();
 
-    // Register realtime subscriptions to refresh store when remote changes occur
+    // Register realtime subscriptions: terapkan hanya 1 baris yang berubah (hemat egress ±90%)
     let unsubscribers: Array<() => void> = [];
-    let productsTimeoutId: any = null;
     let settingsTimeoutId: any = null;
-    let ordersTimeoutId: any = null;
-    let generalTimeoutId: any = null;
-
-    const triggerGeneralSync = (tableName: string) => {
-      console.log(`[Realtime] ${tableName} updated, scheduling sync...`);
-      if (generalTimeoutId) clearTimeout(generalTimeoutId);
-      generalTimeoutId = setTimeout(() => {
-        initializeStore({ showLoading: false }).catch(e => console.warn(`Realtime general sync error from ${tableName}:`, e));
-      }, 4000);
-    };
 
     if (isSupabaseConfigured) {
       try {
-        unsubscribers.push(subscribeToTable('products', () => {
-          console.log('[Realtime] Products updated');
-          if (productsTimeoutId) clearTimeout(productsTimeoutId);
-          productsTimeoutId = setTimeout(() => {
-            fetchProducts().catch(e => console.warn('Realtime products sync error:', e));
-          }, 3000);
-        }));
         unsubscribers.push(subscribeToTable('store_settings', () => {
-          console.log('[Realtime] Settings updated');
           if (settingsTimeoutId) clearTimeout(settingsTimeoutId);
           settingsTimeoutId = setTimeout(() => {
             fetchStoreSettings().catch(e => console.warn('Realtime settings sync error:', e));
           }, 3000);
         }));
-        unsubscribers.push(subscribeToTable('online_orders', () => {
-          console.log('[Realtime] Orders updated');
-          if (ordersTimeoutId) clearTimeout(ordersTimeoutId);
-          ordersTimeoutId = setTimeout(() => {
-            fetchOnlineOrders().catch(e => console.warn('Realtime orders sync error:', e));
-          }, 3000);
-        }));
 
-        // Subscribe to other tables for general sync
-        const generalTables = [
-          'transactions', 'expenses', 'journal_entries', 'ksa_users', 
-          'ksa_branches', 'purchase_orders', 'suppliers', 'closings',
-          'zakat_records', 'zakat_distributions', 'product_categories', 'customers'
+        const realtimeTables = [
+          'products', 'online_orders', 'transactions', 'expenses',
+          'journal_entries', 'ksa_users', 'ksa_branches', 'purchase_orders',
+          'suppliers', 'closings', 'zakat_records', 'zakat_distributions',
+          'product_categories', 'customers'
         ];
-        generalTables.forEach(table => {
-          unsubscribers.push(subscribeToTable(table, () => triggerGeneralSync(table)));
+        realtimeTables.forEach(table => {
+          unsubscribers.push(subscribeToTable(table, (payload) => {
+            try {
+              applyRealtimeEvent(table, payload);
+            } catch (e) {
+              console.warn(`Realtime delta error on ${table}:`, e);
+            }
+          }));
         });
       } catch (e) {
         console.warn('Realtime subscription setup failed:', e);
@@ -194,11 +173,9 @@ export default function App() {
       unsubscribers.forEach(unsub => {
         try { unsub(); } catch (e) {}
       });
-      if (productsTimeoutId) clearTimeout(productsTimeoutId);
       if (settingsTimeoutId) clearTimeout(settingsTimeoutId);
-      if (ordersTimeoutId) clearTimeout(ordersTimeoutId);
     };
-  }, [initializeStore, fetchProducts, fetchStoreSettings, fetchOnlineOrders]);
+  }, [initializeStore, fetchStoreSettings, applyRealtimeEvent]);
 
   if (isLoading) {
     return (

@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { useBranchData } from '../hooks/useBranchData';
 import { useAppStore } from '../store';
 import { 
@@ -38,7 +38,8 @@ import {
 
 export default function TrendPage() {
   const { transactions, expenses, products, activeBranchId } = useBranchData();
-  const { settings, coaList, addJournalEntry, journalEntries, getCalculatedPettyCash, customers, isLoading, currentUser } = useAppStore();
+  const { settings, coaList, addJournalEntry, journalEntries, getCalculatedPettyCash, customers, isLoading, currentUser, ensureFullAccountingLoaded } = useAppStore();
+  useEffect(() => { ensureFullAccountingLoaded(); }, [ensureFullAccountingLoaded]);
   const todayObj = new Date();
   const firstDay = new Date(todayObj.getFullYear(), todayObj.getMonth(), 1).toLocaleDateString('en-CA');
   const currentDay = todayObj.toLocaleDateString('en-CA');

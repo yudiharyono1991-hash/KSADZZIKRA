@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { useAppStore } from '../store';
 import { 
   Calculator, 
@@ -27,8 +27,11 @@ export default function ZakatPage() {
     addZakatDistribution,
     currentUser,
     expenses,
-    journalEntries
+    journalEntries,
+    ensureFullAccountingLoaded
   } = useAppStore();
+
+  useEffect(() => { ensureFullAccountingLoaded(); }, [ensureFullAccountingLoaded]);
 
   const [activeTab, setActiveTab] = useState<'CALCULATOR' | 'DISTRIBUTION'>('CALCULATOR');
 
